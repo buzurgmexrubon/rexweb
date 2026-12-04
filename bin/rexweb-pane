@@ -35,11 +35,15 @@ else
   port="${REXWEB_PORT:-$cfg_port}"
 fi
 id="${REX_BLOCK:?rexweb-pane must run inside a Rex pane}"
-session="${REX_SESSION:?rexweb-pane must run inside a Rex pane}"
 focus="${REXWEB_FOCUS:-false}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexweb needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
+
+# Rex 1.0.1 stopped exporting REX_SESSION into panes; ask Rex for the session
+# that holds this block instead.
+session="${REX_SESSION:-$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty')}"
+[ -n "$session" ] || { printf '  rexweb-pane could not find its Rex session\n'; sleep 3600; exit 1; }
 
 post() {
   # The token header goes in on standard input, so `ps` never shows it.
