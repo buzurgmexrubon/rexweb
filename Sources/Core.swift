@@ -1333,7 +1333,11 @@ final class Tracker {
       if moved || shown.contains(where: { self.displayed[$0.key] != $0.value }) { self.wake(for: 0.3) }
       for (id, d) in shown { self.displayed[id] = d }
       for (id, g) in grids { self.grids[id] = g }
-      if let v { self.views[session] = v; self.reconcile(session) }
+      if let v {
+        self.views[session] = v
+        Tracker.sessionLabels = Set(self.views.values.compactMap { $0["label"] as? String })
+        self.reconcile(session)
+      }
       if self.dirty.remove(session) != nil { self.refresh(session) }
     }
   }
@@ -1358,6 +1362,16 @@ final class Tracker {
   }
 
   static var settingsSize = RexChrome.settingsSize()
+  /// The labels of the sessions rexweb has a view of.
+  static var sessionLabels: Set<String> = []
+
+  /// Whether a window's title is that of Rex's Settings window: "Settings",
+  /// or "Settings - " and the tab it shows. A session window with a tab
+  /// titled Settings has the same, but with a session's name at the end.
+  static func isSettings(_ name: String, labels: Set<String>) -> Bool {
+    guard name == "Settings" || name.hasPrefix("Settings - ") else { return false }
+    return !labels.contains { name == $0 || name.hasSuffix(" - \($0)") }
+  }
 
   /// How far, in points, a pane's terminal may be from its place in a window
   /// and still count as being there. Width and height are added together. A
@@ -1378,10 +1392,12 @@ final class Tracker {
       guard let bd = w[kCGWindowBounds as String] as? NSDictionary,
             let r = CGRect(dictionaryRepresentation: bd), r.width > 200, r.height > 200 else { continue }
       guard onScreenFraction(r) >= 0.5 else { continue }
-      // Rex's Settings window is a big Rex window too, and nothing in the
-      // window list tells it from one that holds panes. Its saved size does.
+      // Rex's Settings window is a big Rex window too. Its saved size tells
+      // it apart, but that lags while it resizes between tabs, so its title
+      // is checked as well.
       if let s = settingsSize, abs(r.width - s.width) < 1, abs(r.height - s.height) < 1 { continue }
       let name = w[kCGWindowName as String] as? String ?? ""
+      if isSettings(name, labels: sessionLabels) { continue }
       if let twin = rex.firstIndex(where: { $0.bounds == r }) {
         if rex[twin].name.isEmpty { rex[twin] = RexWindow(number: rex[twin].number, name: name, bounds: r) }
         continue
@@ -1565,8 +1581,14 @@ final class Tracker {
   /// What a window last had in front is never trusted over its title: the
   /// pairing is only learned while Rex is the active app, so it goes stale
   /// when a window changes session and a pane of ours takes the keyboard.
+  ///
+  /// A window not named by its title must also `fit` the pane. Rex's
+  /// Settings window is only told apart by its saved size, which lags while
+  /// it resizes between tabs, and as the frontmost window it would
+  /// otherwise be taken for the focused session's.
   static func pick(label: String, session: String, windows: [RexWindow],
-                   windowSession: [Int: String], focusedSession: String?) -> Int? {
+                   windowSession: [Int: String], focusedSession: String?,
+                   fits: (RexWindow) -> Bool = { _ in true }) -> Int? {
     func named(_ w: RexWindow) -> Bool {
       !w.name.isEmpty && (w.name == label || w.name.hasSuffix(" - \(label)"))
     }
@@ -1575,7 +1597,7 @@ final class Tracker {
     return windows.indices.first { i in
       let w = windows[i]
       if named(w) { return true }
-      if namesAnother(w) { return false }
+      if namesAnother(w) || !fits(w) { return false }
       if i == 0, !w.name.isEmpty, let focusedSession {
         if session == focusedSession { return true }
         // With other windows to choose from, this one is showing the
@@ -1589,20 +1611,22 @@ final class Tracker {
 
   func window(for p: Panel, _ place: (rect: CGRect, floating: Bool), _ v: [String: Any], _ rexWins: [RexWindow], _ primaryHeight: CGFloat) -> RexWindow? {
     let label = v["label"] as? String ?? ""
-    if let i = Tracker.pick(label: label, session: p.session, windows: rexWins, windowSession: windowSession, focusedSession: focusedSession) {
+    let grid = grids[p.id]
+    if let i = Tracker.pick(label: label, session: p.session, windows: rexWins, windowSession: windowSession,
+                            focusedSession: focusedSession, fits: { w in grid.map { score($0, w) < Tracker.looseFit } ?? true }) {
       return rexWins[i]
     }
     guard p.session == focusedSession else { return nil }
     let free = rexWins.filter { windowSession[$0.number] == nil }
-    guard let g = grids[p.id] else { return free.count == 1 ? free[0] : nil }
+    guard let g = grid else { return free.count == 1 ? free[0] : nil }
     // A lone unclaimed window is only a guess. Take it if the pane's terminal
     // is about the size of the place the pane would have there. A Rex window
     // that holds no panes, such as a dialog, fails that.
-    if free.count == 1 { return score(free[0]) < Tracker.looseFit ? free[0] : nil }
+    if free.count == 1 { return score(g, free[0]) < Tracker.looseFit ? free[0] : nil }
     guard free.count > 1 else { return nil }
-    let ranked = free.map { ($0, score($0)) }.sorted { $0.1 < $1.1 }
+    let ranked = free.map { ($0, score(g, $0)) }.sorted { $0.1 < $1.1 }
     return ranked[1].1 - ranked[0].1 > 2 ? ranked[0].0 : nil
-    func score(_ w: RexWindow) -> Double {
+    func score(_ g: Rex.Grid, _ w: RexWindow) -> Double {
       let body = Tracker.body(place.rect, floating: place.floating, in: w.bounds, insets).body
       let s = Tracker.scale(at: w.bounds, primaryHeight: primaryHeight)
       return abs(body.width - g.columns * g.cellWidth / s) + abs(body.height - g.rows * g.cellHeight / s)
