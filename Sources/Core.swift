@@ -42,15 +42,17 @@ struct Config {
 
   static func load() -> Config {
     var c = Config()
-    defer {
-      if let bin = ProcessInfo.processInfo.environment["REX_BIN"], !bin.isEmpty { c.rexBin = bin }
-      if c.rexBin.isEmpty { c.rexBin = findRex() }
+    func finish(_ cfg: Config) -> Config {
+      var cfg = cfg
+      if let bin = ProcessInfo.processInfo.environment["REX_BIN"], !bin.isEmpty { cfg.rexBin = bin }
+      if cfg.rexBin.isEmpty { cfg.rexBin = findRex() }
+      return cfg
     }
     let url = dir.appendingPathComponent("config.json")
-    guard let data = try? Data(contentsOf: url) else { return c }
+    guard let data = try? Data(contentsOf: url) else { return finish(c) }
     guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       c.configError = "~/.rexweb/config.json isn't a valid JSON object"
-      return c
+      return finish(c)
     }
     func n(_ k: String) -> Double? { (o[k] as? NSNumber)?.doubleValue }
     c.top = n("top"); c.left = n("left"); c.right = n("right"); c.bottom = n("bottom")
@@ -76,7 +78,7 @@ struct Config {
     if let t = o["links"] as? String {
       if ["tab", "split"].contains(t) { c.linkTarget = t } else { c.configError = "links must be \"split\" or \"tab\"" }
     }
-    return c
+    return finish(c)
   }
 }
 
@@ -233,9 +235,12 @@ enum LogFile {
 
 enum Rex {
   static let queue = DispatchQueue(label: "rexweb.rex", attributes: .concurrent)
+  private static let concurrency = DispatchSemaphore(value: 4)
 
   @discardableResult
   static func run(_ args: [String]) -> Data? {
+    concurrency.wait()
+    defer { concurrency.signal() }
     let p = Process()
     if config.rexBin.contains("/") {
       p.executableURL = URL(fileURLWithPath: config.rexBin)
@@ -1213,11 +1218,32 @@ final class Tracker {
   var windowSession: [Int: String] = [:]
   var pendingPair: (Int, String)?
   var focusedSession: String?
+  enum DirtyReason {
+    case any
+    case revision(Int)
+  }
+
   var refreshing = Set<String>()
-  var dirty = Set<String>()
+  var dirty: [String: DirtyReason] = [:]
+  var refreshTimers: [String: DispatchWorkItem] = [:]
+  var lastRefreshStart: [String: Date] = [:]
+  var mountRetries: [String: Int] = [:]
+  var mountRetryTimers: [String: DispatchWorkItem] = [:]
   var eventsProcess: Process?
+  var eventsStartedOnce = false
   var rexWasActive = false
   var insets = RexChrome.read()
+
+  /// Coalesce delay when a quiet session reports a layout change.
+  static let eventDebounce: TimeInterval = 0.05
+  /// Minimum interval between consecutive refreshes of the same session
+  /// during bursts (such as dragging a split divider).
+  static let minRefreshInterval: TimeInterval = 0.2
+  /// Background safety-net reconciliation poll, in case an event was missed.
+  static let safetyPollInterval: TimeInterval = 30.0
+  /// Bounded rechecks of `Rex.size` while a newly placed pane waits for
+  /// Rex.app to mount its terminal and report a desired size.
+  static let mountRetryDelays: [TimeInterval] = [0.2, 0.4, 0.8, 1.5]
 
   func start() {
     Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }
@@ -1226,7 +1252,7 @@ final class Tracker {
       Tracker.settingsSize = RexChrome.settingsSize()
       self?.learnWindows()
     }
-    Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refreshAll() }
+    Timer.scheduledTimer(withTimeInterval: Tracker.safetyPollInterval, repeats: true) { [weak self] _ in self?.refreshAll() }
     // A press of the mouse may start a window drag or a resize.
     NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in self?.wake(for: 1) }
     startEvents()
@@ -1234,53 +1260,122 @@ final class Tracker {
 
   func startEvents() {
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: config.rexBin)
-    p.arguments = ["events", "--all", "--json"]
+    // Follow session-scope events only (not `--all`): `--all` streams every
+    // terminal `block_event` (such as 10 Hz title spinners) and client event
+    // from every session on the server.
+    if config.rexBin.contains("/") {
+      p.executableURL = URL(fileURLWithPath: config.rexBin)
+      p.arguments = ["events", "--json"]
+    } else {
+      p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      p.arguments = [config.rexBin, "events", "--json"]
+    }
     let out = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
     out.fileHandleForReading.readabilityHandler = { [weak self] h in
       let d = h.availableData
-      if d.isEmpty { return }
+      if d.isEmpty { h.readabilityHandler = nil; return }
       DispatchQueue.main.async { self?.events(d) }
     }
-    p.terminationHandler = { [weak self] _ in
-      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.startEvents() }
+    p.terminationHandler = { [weak self] proc in
+      DispatchQueue.main.async {
+        if self?.eventsProcess === proc { self?.eventsProcess = nil }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.startEvents() }
+      }
     }
-    do { try p.run(); eventsProcess = p } catch { log("events failed: \(error)") }
+    do {
+      try p.run()
+      eventsProcess = p
+      if eventsStartedOnce { refreshAll() }
+      eventsStartedOnce = true
+    } catch {
+      log("events failed: \(error)")
+      DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.startEvents() }
+    }
+  }
+
+  func stopEvents() {
+    eventsProcess?.terminationHandler = nil
+    eventsProcess?.terminate()
+    eventsProcess = nil
   }
 
   var eventBuffer = Data()
-  var refreshScheduled = false
 
-  /// Every `rex` command this app runs connects to the server and leaves
-  /// again, and Rex reports both. Refreshing on those would run more
-  /// commands, which report more events, without end.
-  static let ownNoise: Set<String> = ["client_joined", "client_left", "client_connected", "client_disconnected"]
+  enum EventAction: Equatable {
+    case refresh(session: String, revision: Int?)
+    case sessionDestroyed(session: String)
+  }
 
-  static func changesLayout(_ line: Data) -> Bool {
-    guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return true }
-    let type = o["type"] as? String ?? ""
-    if ownNoise.contains(type) { return false }
-    if type == "session_event",
-       let inner = ((o["payload"] as? [String: Any])?["event"] as? [String: Any])?["type"] as? String,
-       ownNoise.contains(inner) { return false }
-    return true
+  /// Session-level events that can change where a browser pane sits, whether
+  /// it is shown, or whether its block still exists. Everything else (client
+  /// connects/disconnects, terminal block events such as title spinners,
+  /// server status) is ignored so noisy events cannot trigger a refresh storm.
+  static let layoutSessionEvents: Set<String> = [
+    "session_view_changed",
+    "window_created",
+    "window_closed",
+    "window_label_changed",
+    "active_window_changed",
+    "session_label_changed",
+    "block_owner_changed",
+    "block_closed",
+  ]
+
+  static func parseEvent(_ line: Data) -> EventAction? {
+    guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+          let type = o["type"] as? String else { return nil }
+    let payload = o["payload"] as? [String: Any]
+    switch type {
+    case "session_destroyed":
+      guard let sid = payload?["session_id"] as? String, !sid.isEmpty else { return nil }
+      return .sessionDestroyed(session: sid)
+    case "session_created":
+      let sid = ((payload?["session"] as? [String: Any])?["session_id"] as? String)
+        ?? (payload?["session_id"] as? String)
+      guard let sid, !sid.isEmpty else { return nil }
+      return .refresh(session: sid, revision: nil)
+    case "session_event":
+      guard let sid = payload?["session_id"] as? String, !sid.isEmpty,
+            let event = payload?["event"] as? [String: Any],
+            let inner = event["type"] as? String,
+            layoutSessionEvents.contains(inner) else { return nil }
+      let rev = inner == "session_view_changed"
+        ? ((event["payload"] as? [String: Any])?["revision"] as? NSNumber)?.intValue
+        : nil
+      return .refresh(session: sid, revision: rev)
+    default:
+      return nil
+    }
   }
 
   func events(_ d: Data) {
     eventBuffer.append(d)
-    var relevant = false
+    var actions: [EventAction] = []
     while let nl = eventBuffer.firstIndex(of: 10) {
-      if Tracker.changesLayout(eventBuffer[eventBuffer.startIndex..<nl]) { relevant = true }
+      if let action = Tracker.parseEvent(eventBuffer[eventBuffer.startIndex..<nl]) {
+        actions.append(action)
+      }
       eventBuffer.removeSubrange(eventBuffer.startIndex...nl)
     }
     if eventBuffer.count > 1 << 20 { eventBuffer.removeAll() }
-    guard relevant, !refreshScheduled else { return }
-    refreshScheduled = true
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-      self?.refreshScheduled = false
-      self?.refreshAll()
+    guard !actions.isEmpty else { return }
+    let tracked = Set(App.shared.panels.values.map(\.session))
+    for action in actions {
+      switch action {
+      case .sessionDestroyed(let sid):
+        guard tracked.contains(sid) else { continue }
+        refreshTimers.removeValue(forKey: sid)?.cancel()
+        dirty.removeValue(forKey: sid)
+        views.removeValue(forKey: sid)
+        Tracker.sessionLabels = Set(views.values.compactMap { $0["label"] as? String })
+        wake(for: 0.3)
+      case .refresh(let sid, let rev):
+        guard tracked.contains(sid) else { continue }
+        if let rev, let cur = (views[sid]?["revision"] as? NSNumber)?.intValue, rev <= cur { continue }
+        scheduleRefresh(sid, revision: rev)
+      }
     }
   }
 
@@ -1291,54 +1386,145 @@ final class Tracker {
     lastChange = max(lastChange, Date().addingTimeInterval(seconds - 1))
   }
 
+  private func markDirty(_ session: String, revision: Int?) {
+    guard let rev = revision else { dirty[session] = .any; return }
+    switch dirty[session] {
+    case .any: break
+    case .revision(let prev): dirty[session] = .revision(max(prev, rev))
+    case nil: dirty[session] = .revision(rev)
+    }
+  }
+
+  func scheduleRefresh(_ session: String, revision: Int? = nil) {
+    if refreshing.contains(session) { markDirty(session, revision: revision); return }
+    if refreshTimers[session] != nil { return }
+    let elapsed = lastRefreshStart[session].map { Date().timeIntervalSince($0) } ?? .infinity
+    let delay = max(Tracker.eventDebounce, Tracker.minRefreshInterval - elapsed)
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.refreshTimers.removeValue(forKey: session)
+      self.refresh(session)
+    }
+    refreshTimers[session] = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+  }
+
   func refreshAll() {
     for s in Set(App.shared.panels.values.map(\.session)) { refresh(s) }
   }
 
   func refresh(_ session: String) {
-    if refreshing.contains(session) { dirty.insert(session); return }
-    refreshing.insert(session)
+    refreshTimers.removeValue(forKey: session)?.cancel()
+    if refreshing.contains(session) { markDirty(session, revision: nil); return }
     let ids = App.shared.panels.values.filter { $0.session == session }.map(\.id)
-    // Each question is its own `rex` process, so ask them all at once: the
-    // refresh then takes as long as the slowest one, not all of them in a row.
-    let group = DispatchGroup()
-    let lock = NSLock()
-    var v: [String: Any]?
-    var shown: [String: Bool] = [:]
-    var grids: [String: Rex.Grid] = [:]
-    group.enter()
+    guard !ids.isEmpty else { return }
+    refreshing.insert(session)
+    lastRefreshStart[session] = Date()
     Rex.queue.async {
       let view = Rex.view(session)
-      lock.lock(); v = view; lock.unlock()
-      group.leave()
+      let placed: [String] = view.map { v in ids.filter { Tracker.placement(of: $0, in: v) != nil } } ?? []
+      // Ask for `size` only on panes placed in the active window: panes in
+      // inactive windows or minimized layers are hidden regardless of `size`.
+      let group = DispatchGroup()
+      let lock = NSLock()
+      var shown: [String: Bool] = [:]
+      var grids: [String: Rex.Grid] = [:]
+      for id in placed {
+        group.enter()
+        Rex.queue.async {
+          let sz = Rex.size(block: id, session: session)
+          lock.lock()
+          if let sz {
+            shown[id] = sz.displayed
+            if let g = sz.grid { grids[id] = g }
+          }
+          lock.unlock()
+          group.leave()
+        }
+      }
+      group.notify(queue: .main) {
+        self.refreshing.remove(session)
+        // Something moved or came on show: place it on the next tick, not
+        // on the idle rate's.
+        let moved = view.map { ($0 as NSDictionary) != (self.views[session] ?? [:]) as NSDictionary } ?? false
+        if moved || shown.contains(where: { self.displayed[$0.key] != $0.value }) { self.wake(for: 0.3) }
+        for (id, d) in shown {
+          self.displayed[id] = d
+          if d { self.cancelMountRetry(id) }
+        }
+        for (id, g) in grids { self.grids[id] = g }
+        if let v = view {
+          self.views[session] = v
+          Tracker.sessionLabels = Set(self.views.values.compactMap { $0["label"] as? String })
+          self.reconcile(session)
+          // A newly placed pane can take ~0.5s for Rex.app to mount its
+          // terminal and send a desired size. Recheck just that pane on a
+          // short bounded backoff rather than polling every session at 1 Hz.
+          for id in placed where App.shared.panels[id] != nil && self.displayed[id] != true {
+            if moved { self.mountRetries[id] = 0 }
+            self.scheduleMountRetry(block: id, session: session)
+          }
+        }
+        if let reason = self.dirty.removeValue(forKey: session) {
+          switch reason {
+          case .any:
+            self.scheduleRefresh(session)
+          case .revision(let needed):
+            let cur = (self.views[session]?["revision"] as? NSNumber)?.intValue
+            if cur == nil || needed > cur! { self.scheduleRefresh(session, revision: needed) }
+          }
+        }
+      }
     }
-    for id in ids {
-      group.enter()
+  }
+
+  private func cancelMountRetry(_ id: String) {
+    mountRetryTimers.removeValue(forKey: id)?.cancel()
+    mountRetries.removeValue(forKey: id)
+  }
+
+  private func scheduleMountRetry(block id: String, session: String) {
+    guard mountRetryTimers[id] == nil else { return }
+    let attempt = mountRetries[id] ?? 0
+    guard attempt < Tracker.mountRetryDelays.count else { return }
+    let delay = Tracker.mountRetryDelays[attempt]
+    mountRetries[id] = attempt + 1
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.mountRetryTimers.removeValue(forKey: id)
+      guard App.shared.panels[id] != nil,
+            let v = self.views[session],
+            Tracker.placement(of: id, in: v) != nil,
+            self.displayed[id] != true else { return }
       Rex.queue.async {
         let sz = Rex.size(block: id, session: session)
-        lock.lock()
-        if let sz {
-          shown[id] = sz.displayed
-          if let g = sz.grid { grids[id] = g }
+        DispatchQueue.main.async {
+          guard App.shared.panels[id] != nil else { return }
+          if let sz {
+            let changed = self.displayed[id] != sz.displayed
+            self.displayed[id] = sz.displayed
+            if let g = sz.grid { self.grids[id] = g }
+            if changed { self.wake(for: 0.3) }
+            if sz.displayed { self.cancelMountRetry(id); return }
+          }
+          self.scheduleMountRetry(block: id, session: session)
         }
-        lock.unlock()
-        group.leave()
       }
     }
-    group.notify(queue: .main) {
-      self.refreshing.remove(session)
-      // Something moved or came on show: place it on the next tick, not
-      // on the idle rate's.
-      let moved = v.map { ($0 as NSDictionary) != (self.views[session] ?? [:]) as NSDictionary } ?? false
-      if moved || shown.contains(where: { self.displayed[$0.key] != $0.value }) { self.wake(for: 0.3) }
-      for (id, d) in shown { self.displayed[id] = d }
-      for (id, g) in grids { self.grids[id] = g }
-      if let v {
-        self.views[session] = v
-        Tracker.sessionLabels = Set(self.views.values.compactMap { $0["label"] as? String })
-        self.reconcile(session)
-      }
-      if self.dirty.remove(session) != nil { self.refresh(session) }
+    mountRetryTimers[id] = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+  }
+
+  func forgetPanel(_ id: String, session: String) {
+    cancelMountRetry(id)
+    displayed.removeValue(forKey: id)
+    grids.removeValue(forKey: id)
+    if !App.shared.panels.values.contains(where: { $0.session == session }) {
+      refreshTimers.removeValue(forKey: session)?.cancel()
+      dirty.removeValue(forKey: session)
+      views.removeValue(forKey: session)
+      lastRefreshStart.removeValue(forKey: session)
+      Tracker.sessionLabels = Set(views.values.compactMap { $0["label"] as? String })
     }
   }
 
@@ -2093,6 +2279,7 @@ final class App: NSObject, NSApplicationDelegate {
   func closePanel(_ id: String) {
     guard let p = panels.removeValue(forKey: id) else { return }
     p.close()
+    tracker.forgetPanel(id, session: p.session)
   }
 
   func openPane(beside id: String, session: String, url: String) {
@@ -2161,7 +2348,10 @@ final class App: NSObject, NSApplicationDelegate {
     }
   }
 
-  func applicationWillTerminate(_ n: Notification) { saveTabs() }
+  func applicationWillTerminate(_ n: Notification) {
+    tracker.stopEvents()
+    saveTabs()
+  }
 
   var termSignal: DispatchSourceSignal?
 
@@ -2171,6 +2361,7 @@ final class App: NSObject, NSApplicationDelegate {
     signal(SIGTERM, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     source.setEventHandler { [weak self] in
+      self?.tracker.stopEvents()
       self?.saveTabs()
       exit(0)
     }
