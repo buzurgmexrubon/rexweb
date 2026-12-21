@@ -711,9 +711,14 @@ final class Panel: NSObject, NSTextFieldDelegate {
   static let barHeight: CGFloat = 30
   static let stripHeight: CGFloat = 26
 
+  /// False for a pane whose page is its own interface, such as a picker: no
+  /// address bar or buttons, and no blank tab the user couldn't navigate.
+  let toolbar: Bool
+
   /// `restore` is a saved tab list, as `savedState` writes it.
-  init(id: String, session: String, restore: [String: Any]? = nil) {
+  init(id: String, session: String, restore: [String: Any]? = nil, toolbar: Bool = true) {
     self.id = id
+    self.toolbar = toolbar
     self.session = session
     window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                            styleMask: [.borderless], backing: .buffered, defer: false)
@@ -766,6 +771,7 @@ final class Panel: NSObject, NSTextFieldDelegate {
     }
     strip.onNew = { [weak self] in self?.newTabFromUI() }
     strip.isHidden = true
+    bar.isHidden = !toolbar
     root.addSubview(strip)
     root.addSubview(bar)
 
@@ -897,6 +903,7 @@ final class Panel: NSObject, NSTextFieldDelegate {
   }
 
   func newTabFromUI() {
+    guard toolbar else { return }
     newTab(url: "", foreground: true)
     focusURL()
   }
@@ -1028,7 +1035,7 @@ final class Panel: NSObject, NSTextFieldDelegate {
   func layout() {
     guard let root = window.contentView else { return }
     let b = root.bounds
-    let h = Panel.barHeight
+    let h = toolbar ? Panel.barHeight : 0
     let s = strip.isHidden ? 0 : Panel.stripHeight
     place(strip, NSRect(x: 0, y: b.height - s, width: b.width, height: s))
     place(bar, NSRect(x: 0, y: b.height - s - h, width: b.width, height: h))
@@ -1082,6 +1089,7 @@ final class Panel: NSObject, NSTextFieldDelegate {
   }
 
   func focusURL() {
+    guard toolbar else { return }
     window.makeFirstResponder(urlField)
     urlField.currentEditor()?.selectAll(nil)
   }
@@ -2422,7 +2430,7 @@ final class App: NSObject, NSApplicationDelegate {
       if let p = panels[id] { return ok(p.info()) }
       // A pane that still has saved tabs is coming back after the app
       // restarted. Its tabs win over the address the pane script sends.
-      let p = Panel(id: id, session: session, restore: savedTabs[id])
+      let p = Panel(id: id, session: session, restore: savedTabs[id], toolbar: input["toolbar"] as? Bool ?? true)
       panels[id] = p
       tracker.refresh(session)
       let url = p.restored ? p.activeTab.url : (input["url"] as? String ?? "")

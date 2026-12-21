@@ -36,6 +36,9 @@ else
 fi
 id="${REX_BLOCK:?rexweb-pane must run inside a Rex pane}"
 focus="${REXWEB_FOCUS:-false}"
+# REXWEB_TOOLBAR=false leaves out the address bar.
+toolbar=true
+[ "${REXWEB_TOOLBAR:-true}" = false ] && toolbar=false
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexweb needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
@@ -84,7 +87,7 @@ ensure_app() {
 reg_out=""
 register() {
   reg_out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --argjson f "$focus" \
-    '{id:$id, session:$s, url:$u, focus:$f}')")"
+    --argjson t "$toolbar" '{id:$id, session:$s, url:$u, focus:$f, toolbar:$t}')")"
   jq -e '.id' >/dev/null 2>&1 <<<"$reg_out" || return 1
   show "rexweb · ${url:-blank}"
 }
