@@ -8,13 +8,15 @@
 --
 --   require("rexweb").setup{
 --     key = "shift+cmd+b",   -- open a browser pane; false for no shortcut
+--     chromium_key = false,  -- open a Chromium pane; set a key such as "opt+shift+cmd+b"
 --     split = "right",       -- right, left, above, or below
 --     ratio = 0.5,           -- the share of the split the browser pane gets
 --     home = "",             -- the page a new pane opens; empty focuses the address bar
 --     engine = nil,          -- "webkit" or "chromium"; nil leaves the choice to rexweb-pane
 --   }
 --
--- engine = "chromium" needs RexWebChromium.app (./install.sh --with-chromium).
+-- engine = "chromium" and the Chromium actions need RexWebChromium.app
+-- (./install.sh --with-chromium).
 
 local M = {}
 
@@ -26,6 +28,7 @@ local PANE = APP .. "/Contents/Resources/rexweb-pane"
 
 local defaults = {
   key = "shift+cmd+b",
+  chromium_key = false,
   split = "right",
   ratio = 0.5,
   home = "",
@@ -37,6 +40,13 @@ local placement = {
   below = { direction = "vertical", side = "after" },
   above = { direction = "vertical", side = "before" },
 }
+
+local function check_engine(engine)
+  if engine ~= nil and engine ~= "webkit" and engine ~= "chromium" then
+    return nil, "rexweb: engine must be webkit or chromium, not " .. tostring(engine)
+  end
+  return engine, nil
+end
 
 local function pane_block(url, engine)
   local command = { "env", "REXWEB_FOCUS=true" }
@@ -59,8 +69,30 @@ function M.setup(opts)
   if where == nil then
     error("rexweb: split must be right, left, above, or below, not " .. tostring(opts.split), 0)
   end
-  if opts.engine ~= nil and opts.engine ~= "webkit" and opts.engine ~= "chromium" then
-    error("rexweb: engine must be webkit or chromium, not " .. tostring(opts.engine), 0)
+  local _, eng_err = check_engine(opts.engine)
+  if eng_err ~= nil then error(eng_err, 0) end
+
+  local function open_split(ctx, url, engine)
+    local eng, err = check_engine(engine)
+    if err ~= nil then error(err, 0) end
+    local split, serr = rex.session.new_split{
+      anchor_id = ctx.block_id,
+      direction = where.direction,
+      side = where.side,
+      ratio = where.side == "after" and (1 - opts.ratio) or opts.ratio,
+      focus = true,
+      layout = pane_block(url or opts.home, eng),
+    }
+    if serr ~= nil then error(serr, 0) end
+    return split
+  end
+
+  local function open_tab(url, engine)
+    local eng, err = check_engine(engine)
+    if err ~= nil then error(err, 0) end
+    local w, werr = rex.session.new_window{ layout = pane_block(url or opts.home, eng) }
+    if werr ~= nil then error(werr, 0) end
+    return w
   end
 
   rex.action{
@@ -69,18 +101,9 @@ function M.setup(opts)
     description = "Open a browser pane beside this pane.",
     category = "Browser",
     keywords = "browser web webkit safari chromium chrome url page preview localhost",
-    args = { url = "string?" },
+    args = { url = "string?", engine = "string?" },
     run = function(ctx, args)
-      local split, err = rex.session.new_split{
-        anchor_id = ctx.block_id,
-        direction = where.direction,
-        side = where.side,
-        ratio = where.side == "after" and (1 - opts.ratio) or opts.ratio,
-        focus = true,
-        layout = pane_block(args.url or opts.home, opts.engine),
-      }
-      if err ~= nil then error(err, 0) end
-      return split
+      return open_split(ctx, args.url, args.engine or opts.engine)
     end,
   }
 
@@ -90,16 +113,41 @@ function M.setup(opts)
     description = "Open a browser pane in a new tab.",
     category = "Browser",
     keywords = "browser web webkit safari chromium chrome url page tab window",
+    args = { url = "string?", engine = "string?" },
+    run = function(ctx, args)
+      return open_tab(args.url, args.engine or opts.engine)
+    end,
+  }
+
+  rex.action{
+    name = "rexweb_open_chromium",
+    title = "Open Chromium Pane",
+    description = "Open a Chromium browser pane beside this pane.",
+    category = "Browser",
+    keywords = "browser web chromium chrome devtools url page preview localhost",
     args = { url = "string?" },
     run = function(ctx, args)
-      local w, err = rex.session.new_window{ layout = pane_block(args.url or opts.home, opts.engine) }
-      if err ~= nil then error(err, 0) end
-      return w
+      return open_split(ctx, args.url, "chromium")
+    end,
+  }
+
+  rex.action{
+    name = "rexweb_open_chromium_tab",
+    title = "Open Chromium Tab",
+    description = "Open a Chromium browser pane in a new tab.",
+    category = "Browser",
+    keywords = "browser web chromium chrome devtools url page tab window",
+    args = { url = "string?" },
+    run = function(ctx, args)
+      return open_tab(args.url, "chromium")
     end,
   }
 
   if opts.key then
     rex.bind(opts.key, "rexweb_open")
+  end
+  if opts.chromium_key then
+    rex.bind(opts.chromium_key, "rexweb_open_chromium")
   end
 end
 
