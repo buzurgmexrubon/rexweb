@@ -24,9 +24,30 @@ Everything upstream does still works the same way. The fork adds:
   `rexweb devtools` opens DevTools, `rexweb cdp` sends any DevTools Protocol
   command, and a [debugging port](#the-devtools-protocol-port) can be turned
   on.
-- **Fixes.** Scripted clicks that were dropped when the app was not in front,
-  a pane drawn over the wrong Rex window, and a redraw storm that raised
-  Rex's idle CPU.
+- **Works with Rex 1.0.1 and later.** That Rex stopped setting
+  `REX_SESSION` in panes, so upstream's `rexweb-pane` exits at startup and no
+  browser pane opens. The fork finds the session from `rex whoami` instead.
+- **Keys that act like the rest of Rex.** `Cmd-Q` in a browser pane quits
+  Rex, as in any other pane, instead of quitting RexWeb and blanking every
+  pane. `Shift-Cmd-H` / `J` / `K` / `L` move to the next Rex pane, for people
+  who bind those keys to `pane.focus.*` in Rex's `init.lua`.
+- **Faster panes.** A new floating pane shows in about 0.05s instead of
+  0.75s, and a pane being resized follows at once instead of vanishing for
+  0.4s.
+- **The right window.** A pane is drawn over the frontmost Rex window showing
+  its session, even with one session open in two windows. A background
+  session's pane no longer lands on the session on screen, and panes stay out
+  of Rex's Settings window, including while it resizes.
+- **Lower CPU.** A redraw storm is gone, and so is a storm of `rex`
+  commands set off by noisy terminal events and polling once a second.
+- **Install and safety.** The build can sign `RexWeb.app` with your own
+  identity (`SIGN` in `local.mk`), so macOS keeps permissions such as Screen
+  Recording across rebuilds. The app keeps a log under `~/.rexweb` that only
+  you can read. The API token no longer appears on `curl`'s command line,
+  where other users could see it with `ps`. `rexweb-pane` refuses to run by
+  hand, since run from a shell it would take over that shell's pane.
+- **Scripted clicks that land.** Clicks sent from scripts are no longer
+  dropped when RexWeb is not the app in front.
 
 This README is the full manual for the fork, so you do not need the upstream
 one. [docs/EXTENSIONS.md](docs/EXTENSIONS.md) explains how each addition works
