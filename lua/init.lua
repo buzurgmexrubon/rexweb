@@ -11,9 +11,9 @@
 --     chromium_key = false,  -- open a Chromium pane; set a key such as "opt+shift+cmd+b"
 --     split = "right",       -- right, left, above, or below
 --     ratio = 0.5,           -- the share of the split the browser pane gets
---     home = "",             -- the page a new pane opens (also from `rexweb open`, the
---                            -- browser pane's own shortcut, and Undo Close); empty
---                            -- focuses the address bar
+--     home = "",             -- the page a new pane (every way of opening one, also
+--                            -- Undo Close) and a new tab from Cmd-T or + open;
+--                            -- empty focuses the address bar
 --     engine = nil,          -- "webkit" or "chromium"; nil leaves the choice to rexweb-pane
 --     undo_key = "shift+cmd+t", -- reopen the pane or tab closed most recently, else
 --                               -- Rex's own Undo Close; false for no shortcut

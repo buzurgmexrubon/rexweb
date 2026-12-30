@@ -140,7 +140,7 @@ pane. Use `--no-wait` to skip the wait.
 | `Shift-Cmd-R` | Reload without cache |
 | `Cmd-[` / `Cmd-]` | Back / forward |
 | `Cmd-+` / `Cmd--` / `Cmd-0` | Zoom |
-| `Cmd-T` | New tab |
+| `Cmd-T` | New tab (the `home` page, when set; otherwise blank with the address bar) |
 | `Cmd-W` | Close the tab. On the last tab, close the pane. Asks first, following Rex's close confirmation setting |
 | `Shift-Cmd-T` | Reopen the tab or pane closed in the last minute, with its place in the layout |
 | `Cmd-Q` | Quit Rex, as in any other Rex pane |
@@ -161,7 +161,9 @@ pane, run `rexweb devtools` instead.
 A browser pane holds one or more tabs. Each tab is its own page. A pane with
 one tab looks the same as before. With two or more tabs, a strip of tabs
 shows above the address bar. Click a tab to show it. Each tab has a close
-button, and the `+` button at the end of the strip opens a new tab.
+button, and the `+` button at the end of the strip opens a new tab. A new tab
+from the pane's own `+` or `Cmd-T` opens the `home` page when one is set;
+`rexweb tab new` without an address still opens it empty.
 
 Links open tabs in the same pane:
 
@@ -434,7 +436,7 @@ require("rexweb").setup{
   key = "shift+cmd+b",  -- false for no shortcut
   split = "right",      -- right, left, above, or below
   ratio = 0.5,          -- the browser's share of the split
-  home = "",            -- a new pane's page, however the pane is opened; empty focuses the address bar
+  home = "",            -- a new pane's and a new tab's page; empty focuses the address bar
   engine = "chromium",  -- "webkit" or "chromium"; leave it out to use config.json
   undo_key = "shift+cmd+t", -- reopen the tab or pane closed last; false for no shortcut
 }

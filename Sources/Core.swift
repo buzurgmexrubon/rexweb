@@ -27,6 +27,15 @@ struct Config {
 
   static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexweb")
 
+  /// The page new panes and new tabs open, as the rexweb setup set it. The
+  /// setup writes it to ~/.rexweb/home, which the pane script reads too.
+  static var homeURL: String? {
+    guard let data = try? Data(contentsOf: dir.appendingPathComponent("home")),
+          let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !s.isEmpty else { return nil }
+    return s
+  }
+
   static func findRex() -> String {
     let fm = FileManager.default
     let home = fm.homeDirectoryForCurrentUser.path
@@ -922,8 +931,13 @@ final class Panel: NSObject, NSTextFieldDelegate {
 
   func newTabFromUI() {
     guard toolbar else { return }
-    newTab(url: "", foreground: true)
-    focusURL()
+    let t = newTab(url: "", foreground: true)
+    if let home = Config.homeURL {
+      t.load(home, exact: true)
+      engine.focus()
+    } else {
+      focusURL()
+    }
   }
 
   /// Shows a tab, waking it if it is asleep.
