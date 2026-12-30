@@ -704,7 +704,7 @@ final class Panel: NSObject, NSTextFieldDelegate {
 
   static let consoleLimit = 1000
   static let consoleLevels: Set<String> = ["log", "info", "warn", "error", "debug", "navigation"]
-  let window: OverlayWindow
+  var window: OverlayWindow
   let strip = TabStrip()
   let bar = NSView()
   let urlField = NSTextField()
@@ -741,6 +741,17 @@ final class Panel: NSObject, NSTextFieldDelegate {
   static let barHeight: CGFloat = 30
   static let stripHeight: CGFloat = 26
 
+  static func makeOverlayWindow() -> OverlayWindow {
+    let w = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    w.isReleasedWhenClosed = false
+    w.hasShadow = false
+    w.backgroundColor = .clear
+    w.isOpaque = false
+    w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    return w
+  }
+
   /// False for a pane whose page is its own interface, such as a picker: no
   /// address bar or buttons, and no blank tab the user couldn't navigate.
   let toolbar: Bool
@@ -750,15 +761,8 @@ final class Panel: NSObject, NSTextFieldDelegate {
     self.id = id
     self.toolbar = toolbar
     self.session = session
-    window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
-                           styleMask: [.borderless], backing: .buffered, defer: false)
+    window = Panel.makeOverlayWindow()
     super.init()
-
-    window.isReleasedWhenClosed = false
-    window.hasShadow = false
-    window.backgroundColor = .clear
-    window.isOpaque = false
-    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
     let root = NSView()
     root.wantsLayer = true
@@ -834,15 +838,44 @@ final class Panel: NSObject, NSTextFieldDelegate {
     }
     activeTab.engine.view.isHidden = false
     layout()
-    NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
-      self?.layout()
-    }
-    NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
-      guard let self else { return }
-      self.lastActive = Date()
-      Rex.async(["focus", "-s", self.session, self.id])
-    }
+    observeWindow()
     tabsChanged()
+  }
+
+  private var windowObservers: [NSObjectProtocol] = []
+
+  private func observeWindow() {
+    windowObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    windowObservers = [
+      NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
+        self?.layout()
+      },
+      NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+        guard let self else { return }
+        self.lastActive = Date()
+        Rex.async(["focus", "-s", self.session, self.id])
+      },
+    ]
+  }
+
+  /// Moves the pane's contents to a fresh overlay window, for when AppKit has
+  /// left the old one off the active Space (see Tracker). The page views move
+  /// with the content view, so the pages keep their state and audio. The new
+  /// window starts at the old one's frame so it never shows in the wrong
+  /// place for a frame.
+  func recreateWindow() {
+    let old = window
+    let root = old.contentView
+    let frame = old.frame
+    old.contentView = nil
+    window = Panel.makeOverlayWindow()
+    window.setFrame(frame, display: false)
+    window.contentView = root
+    observeWindow()
+    old.orderOut(nil)
+    old.close()
+    lastFrame = frame
+    layout()
   }
 
   // MARK: Tabs
@@ -1249,6 +1282,8 @@ final class Panel: NSObject, NSTextFieldDelegate {
     dismissConfirm()
     borrow = nil
     tabs.forEach { $0.close() }
+    windowObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    windowObservers = []
     window.orderOut(nil)
     window.close()
   }
@@ -1694,6 +1729,8 @@ final class Tracker {
     cancelMountRetry(id)
     displayed.removeValue(forKey: id)
     lastDebug.removeValue(forKey: id)
+    offSpaceSince.removeValue(forKey: id)
+    offSpaceFixes.removeValue(forKey: id)
     grids.removeValue(forKey: id)
     if !App.shared.panels.values.contains(where: { $0.session == session }) {
       refreshTimers.removeValue(forKey: session)?.cancel()
@@ -2053,11 +2090,12 @@ final class Tracker {
         }
       }
       p.visible = true
+      rebuildOverlayIfOffSpace(p, rw)
       let direct = Tracker.pick(label: v["label"] as? String ?? "", session: p.session, windows: rexWins,
                                 windowSession: windowSession, focusedSession: focusedSession,
                                 windowLabel: wLabels.own, otherWindowLabels: wLabels.others,
                                 fits: { w in grids[p.id].map { gridError($0, w, place, primaryHeight) < Tracker.looseFit } ?? true })
-      debugShown(p, "rw=\(rw.number) pick=\(direct.map(String.init) ?? "nil") onScreen=\(Tracker.debugWindows(rexWins))")
+      debugShown(p, "rw=\(rw.number) pick=\(direct.map(String.init) ?? "nil") onScreen=\(Tracker.debugWindows(rexWins)) activeSpace=\(p.window.isOnActiveSpace)")
       if p.pendingFocus {
         p.pendingFocus = false
         App.shared.focus(p)
@@ -2075,7 +2113,12 @@ final class Tracker {
   func learnWindows() {
     let wins = Tracker.rexWindows().rex
     let live = Set(wins.map(\.number))
-    windowSession = windowSession.filter { live.contains($0.key) }
+    // An empty list while Rex runs means Rex has no window on the active
+    // space right now — another Space, or a video gone full screen — not
+    // that all its windows closed: keep the pairings so they are still there
+    // when Rex returns. When Rex isn't running its windows are really gone.
+    let rexRunning = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.superlogical.rex" }
+    if !wins.isEmpty || !rexRunning { windowSession = windowSession.filter { live.contains($0.key) } }
     focusedSession = (RexChrome.value("lastFocusedSession") as? Data)
       .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["sessionID"] as? String
     let rexActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
@@ -2206,10 +2249,50 @@ final class Tracker {
   }
 
   func hide(_ p: Panel) {
+    offSpaceSince.removeValue(forKey: p.id)
+    offSpaceFixes.removeValue(forKey: p.id)
     if p.visible { p.window.orderOut(nil); p.visible = false; lastChange = Date() }
   }
 
   var lastDebug: [String: String] = [:]
+
+  /// When a shown pane's overlay was first seen off the active space, and how
+  /// many times its window has been rebuilt trying to fix that.
+  var offSpaceSince: [String: Date] = [:]
+  var offSpaceFixes: [String: Int] = [:]
+  /// At most this many window rebuilds per pane until it is back on the
+  /// active space, so a window that can't be fixed is not rebuilt forever.
+  static let maxOffSpaceFixes = 3
+
+  /// After one of this app's own windows leaves a full-screen space — a
+  /// video gone full screen in a tab does that — AppKit can leave a pane's
+  /// overlay ordered in but off the active space. The window reports
+  /// isVisible, yet the window server keeps it off screen, and ordering it
+  /// above the Rex window again does not bring it back: only a fresh window
+  /// does. Once that state has lasted a moment, move the pane to a new
+  /// window. The page view moves with it, so a playing video carries on.
+  func rebuildOverlayIfOffSpace(_ p: Panel, _ rw: RexWindow) {
+    guard !p.window.isOnActiveSpace else {
+      offSpaceSince.removeValue(forKey: p.id)
+      offSpaceFixes.removeValue(forKey: p.id)
+      return
+    }
+    // A full-screen window of this app on show means a page is full screen
+    // right now (on this display or another one): leave the pane alone.
+    if NSApp.windows.contains(where: { $0.isVisible && $0.styleMask.contains(.fullScreen) }) { return }
+    let since = offSpaceSince[p.id] ?? Date()
+    offSpaceSince[p.id] = since
+    guard Date().timeIntervalSince(since) > 0.75 else { return }
+    let fixes = offSpaceFixes[p.id, default: 0]
+    guard fixes < Tracker.maxOffSpaceFixes else { return }
+    offSpaceFixes[p.id] = fixes + 1
+    offSpaceSince.removeValue(forKey: p.id)
+    log("pane \(p.id.suffix(6)): overlay was off the active space; rebuilt its window")
+    p.recreateWindow()
+    p.window.order(.above, relativeTo: rw.number)
+    p.visible = true
+    lastChange = Date()
+  }
 
   static func debugWindows(_ wins: [RexWindow]) -> String {
     "[" + wins.map { "\($0.number):\($0.name.isEmpty ? "-" : $0.name)@\(Int($0.bounds.width))x\(Int($0.bounds.height))+\(Int($0.bounds.minX)),\(Int($0.bounds.minY)))" }.joined(separator: ", ") + "]"
@@ -2686,6 +2769,7 @@ final class App: NSObject, NSApplicationDelegate {
   }
 
   func closePanel(_ id: String) {
+    registerMisses.removeValue(forKey: id)
     guard let p = panels.removeValue(forKey: id) else { return }
     p.close()
     tracker.forgetPanel(id, session: p.session)
@@ -2793,6 +2877,13 @@ final class App: NSObject, NSApplicationDelegate {
   var closedFile: URL { Config.dir.appendingPathComponent("closed-\(Engine.name).json") }
   /// Tab lists of reopened panes waiting for their pane script to register.
   var pendingRestore: [String: [String: Any]] = [:]
+  /// Panes whose /register is waiting for Rex's session view to be checked,
+  /// with when that check started.
+  var registering: [String: Date] = [:]
+  /// When /register first found a block missing from Rex's session view. A
+  /// second miss at least half a second later means the block is really gone;
+  /// one miss alone can be a view that hasn't caught up yet.
+  var registerMisses: [String: Date] = [:]
 
   func loadClosed() -> [[String: Any]] {
     guard let data = try? Data(contentsOf: closedFile),
@@ -2990,6 +3081,27 @@ final class App: NSObject, NSApplicationDelegate {
     return m.count == 1 ? m[0] : nil
   }
 
+  /// Creates the pane for a /register whose block Rex still has.
+  private func registerPanel(id: String, session: String, input: [String: Any], ok: @escaping (Any) -> Void) {
+    if let p = panels[id] { return ok(p.info()) }
+    // A pane that still has saved tabs is coming back after the app
+    // restarted. A pane reopened by Undo Close brings the tabs held in
+    // pendingRestore. They win over the address the pane script sends.
+    let pending = pendingRestore.removeValue(forKey: id)
+    let restore = savedTabs[id] ?? pending
+    let p = Panel(id: id, session: session, restore: restore, toolbar: input["toolbar"] as? Bool ?? true)
+    panels[id] = p
+    tracker.refresh(session)
+    let url = p.restored ? p.activeTab.url : (input["url"] as? String ?? "")
+    if !p.restored, !url.isEmpty { p.load(url) }
+    log("pane \(id.suffix(6)) registered in session \(session.suffix(6)), \(p.restored ? "with \(p.tabs.count) saved tab(s)" : "url \(url.isEmpty ? "(none)" : String(url.prefix(200)))")")
+    if input["focus"] as? Bool == true {
+      p.focusURLWhenShown = url.isEmpty && !p.restored
+      self.focus(p)
+    }
+    ok(p.info())
+  }
+
   func js(_ t: Tab, _ body: String, _ args: [String: Any], _ done: @escaping (Any?, String?) -> Void) {
     t.engine.call(body, args, done)
   }
@@ -3018,22 +3130,34 @@ final class App: NSObject, NSApplicationDelegate {
     case "/register":
       guard let id = input["id"] as? String, let session = input["session"] as? String else { return fail("id and session required") }
       if let p = panels[id] { return ok(p.info()) }
-      // A pane that still has saved tabs is coming back after the app
-      // restarted. A pane reopened by Undo Close brings the tabs held in
-      // pendingRestore. They win over the address the pane script sends.
-      let pending = pendingRestore.removeValue(forKey: id)
-      let restore = savedTabs[id] ?? pending
-      let p = Panel(id: id, session: session, restore: restore, toolbar: input["toolbar"] as? Bool ?? true)
-      panels[id] = p
-      tracker.refresh(session)
-      let url = p.restored ? p.activeTab.url : (input["url"] as? String ?? "")
-      if !p.restored, !url.isEmpty { p.load(url) }
-      log("pane \(id.suffix(6)) registered in session \(session.suffix(6)), \(p.restored ? "with \(p.tabs.count) saved tab(s)" : "url \(url.isEmpty ? "(none)" : String(url.prefix(200)))")")
-      if input["focus"] as? Bool == true {
-        p.focusURLWhenShown = url.isEmpty && !p.restored
-        self.focus(p)
+      // The pane script registers again every couple of seconds while it
+      // waits for this app. Check that Rex still has the block first: a pane
+      // whose block Rex closed but whose process outlived it would otherwise
+      // register again, get closed by the tracker, and repeat forever. One
+      // check can catch a session view before it lists a fresh block, so
+      // the block is only declared gone on a second miss a moment later.
+      if let t = registering[id], Date().timeIntervalSince(t) < 5 {
+        return reply(425, ["error": "registration in progress", "retry": true])
       }
-      return ok(p.info())
+      registering[id] = Date()
+      Rex.queue.async {
+        let view = Rex.view(session)
+        DispatchQueue.main.async {
+          self.registering.removeValue(forKey: id)
+          if let view, !Tracker.allBlockIDs(view).contains(id) {
+            if let miss = self.registerMisses[id], Date().timeIntervalSince(miss) >= 0.5 {
+              self.registerMisses.removeValue(forKey: id)
+              log("pane \(id.suffix(6)) register refused: Rex no longer has its block in session \(session.suffix(6))")
+              return reply(410, ["error": "Rex no longer has this pane's block", "gone": true])
+            }
+            if self.registerMisses[id] == nil { self.registerMisses[id] = Date() }
+            return reply(425, ["error": "Rex doesn't list this block yet", "retry": true])
+          }
+          self.registerMisses.removeValue(forKey: id)
+          self.registerPanel(id: id, session: session, input: input, ok: ok)
+        }
+      }
+      return
     case "/close":
       guard let id = input["id"] as? String else { return fail("id required") }
       if let p = panels[id] { log("pane \(id.suffix(6)) closed by its pane script or the CLI") ; recordClosedFromPanel(p) }

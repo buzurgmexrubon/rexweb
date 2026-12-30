@@ -101,10 +101,17 @@ register() {
 connect() {
   # Register first: RexWeb is normally already running, which saves the health check.
   register && return
+  # Rex no longer has the block, so this script outlived its pane: stop
+  # registering instead of asking again every two seconds forever.
+  jq -e '.gone' >/dev/null 2>&1 <<<"$reg_out" && exit 0
+  # RexWeb is still checking, or hasn't seen the block yet: try again next round.
+  jq -e '.retry' >/dev/null 2>&1 <<<"$reg_out" && return
   ensure_app
   case $? in
-    0) register ||
-         show "rexweb · couldn't register: $(jq -r '.error // "no answer"' <<<"$reg_out" 2>/dev/null). Run: rexweb doctor" ;;
+    0) register && return
+       jq -e '.gone' >/dev/null 2>&1 <<<"$reg_out" && exit 0
+       jq -e '.retry' >/dev/null 2>&1 <<<"$reg_out" && return
+       show "rexweb · couldn't register: $(jq -r '.error // "no answer"' <<<"$reg_out" 2>/dev/null). Run: rexweb doctor" ;;
     2) show "rexweb · ${appname}.app isn't installed. Close this pane, or run ./install.sh"; missing=$((missing + 1)) ;;
   esac
 }
