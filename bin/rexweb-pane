@@ -15,6 +15,12 @@ if [ "$by_hand" = 1 ]; then
 fi
 PATH="$PATH:/usr/bin:/opt/homebrew/bin:/usr/local/bin"
 url="${1:-}"
+# A new pane opened without a URL opens the page set as `home` in the
+# rexweb setup, so every way of opening a pane lands on it (Shift-Cmd-B,
+# `rexweb open`, and the browser pane's own shortcut).
+if [ -z "$url" ] && [ -s "$HOME/.rexweb/home" ]; then
+  url="$(head -c 4096 "$HOME/.rexweb/home" | tr -d '\r\n')"
+fi
 cfg="$HOME/.rexweb/config.json"
 # One jq call reads all three config values, and none is needed when the
 # environment gives both. The defaults stand if the config can't be read.

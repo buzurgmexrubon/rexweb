@@ -141,7 +141,8 @@ pane. Use `--no-wait` to skip the wait.
 | `Cmd-[` / `Cmd-]` | Back / forward |
 | `Cmd-+` / `Cmd--` / `Cmd-0` | Zoom |
 | `Cmd-T` | New tab |
-| `Cmd-W` | Close the tab. On the last tab, close the pane |
+| `Cmd-W` | Close the tab. On the last tab, close the pane. Asks first, following Rex's close confirmation setting |
+| `Shift-Cmd-T` | Reopen the tab or pane closed in the last minute, with its place in the layout |
 | `Cmd-Q` | Quit Rex, as in any other Rex pane |
 | `Ctrl-Tab` / `Ctrl-Shift-Tab` | Next tab / previous tab |
 | `Shift-Cmd-B` | Open another browser pane beside it |
@@ -200,7 +201,10 @@ the pane. `rexweb close` closes the whole pane, with every tab in it.
 
 **Tabs come back.** When RexWeb restarts, each pane gets its tabs back. Only
 the tab that was showing loads. The others stay asleep until you select them.
-Blank tabs do not come back. Closing a pane forgets its tabs.
+Blank tabs do not come back. A closed tab or pane is kept for a minute for
+`Shift-Cmd-T` (`rexweb undo`), which puts its tabs back and places the pane
+where it was in the layout. The list survives a RexWeb restart; closing the
+pane some other way, such as `rexweb close`, is undoable the same way.
 
 **Idle tabs sleep.** A background tab that nobody has used for 30 minutes is
 unloaded to give its memory back. Its tab stays in the strip, dimmed, and the
@@ -268,7 +272,7 @@ $ rexweb eval -b "$id" 'document.querySelector("#meta").textContent'
 | `devtools [close]` | Chromium panes only. Open or close Chromium DevTools |
 | `cdp METHOD [PARAMS]` | Chromium panes only. Send one Chrome DevTools Protocol command and print the result |
 | `tabs`, `tab new`, `tab select`, `tab close` | List, open, show, and close [tabs](#tabs) |
-| `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close` | |
+| `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close`, `undo` | `undo` reopens the pane or tab closed most recently (exit status 3 when there is none) |
 
 Scripts and agents must keep the ID from `open` and pass it with `-b ID`.
 Without `-b`, a command acts on the most recently used pane. That pane can
@@ -430,8 +434,9 @@ require("rexweb").setup{
   key = "shift+cmd+b",  -- false for no shortcut
   split = "right",      -- right, left, above, or below
   ratio = 0.5,          -- the browser's share of the split
-  home = "",            -- a new pane's page; empty focuses the address bar
+  home = "",            -- a new pane's page, however the pane is opened; empty focuses the address bar
   engine = "chromium",  -- "webkit" or "chromium"; leave it out to use config.json
+  undo_key = "shift+cmd+t", -- reopen the tab or pane closed last; false for no shortcut
 }
 ```
 

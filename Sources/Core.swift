@@ -167,7 +167,9 @@ enum RexChrome {
       i.floatTop = 38
       let collapsed = (value("sidebarCollapsed") as? NSNumber)?.boolValue ?? false
       if !collapsed {
-        let w = (value("sidebarWidth") as? NSNumber)?.doubleValue ?? 0
+        // Rex writes sidebarWidth only when the user drags the sidebar edge; until then
+        // it draws the sidebar at its 240 pt default (upstream issue #8, PR #4).
+        let w = (value("sidebarWidth") as? NSNumber)?.doubleValue ?? 240
         if value("sidebarPosition") as? String == "right" { i.right = w; i.floatRight = w } else { i.left = w; i.floatLeft = w; i.floatTop = 0 }
       }
     }
@@ -707,6 +709,20 @@ final class Panel: NSObject, NSTextFieldDelegate {
   var focusedInRex = false
   var pendingFocus = false
   var focusURLWhenShown = false
+  /// Set when this panel's close was already put in the Undo Close history,
+  /// so the /close route or the tracker doesn't add it twice.
+  var closeRecorded = false
+  /// Where the pane sat in its Rex window's layout, kept from the last view
+  /// that had it, for Undo Close.
+  var lastPlacement: [String: Any]?
+  var lastPlacementRevision: Int?
+  /// The card asking whether to close something, while it is up.
+  private var confirmCard: NSVisualEffectView?
+  private var confirmBackdrop: NSView?
+  private var confirmLabel: NSTextField?
+  private var confirmButtons: [NSButton] = []
+  private var confirmAccept: (() -> Void)?
+  var confirming: Bool { confirmCard != nil }
 
   static let barHeight: CGFloat = 30
   static let stripHeight: CGFloat = 26
@@ -767,7 +783,7 @@ final class Panel: NSObject, NSTextFieldDelegate {
     }
     strip.onClose = { [weak self] i in
       guard let self, i < self.tabs.count else { return }
-      self.closeTab(self.tabs[i])
+      self.requestClose(self.tabs[i])
     }
     strip.onNew = { [weak self] in self?.newTabFromUI() }
     strip.isHidden = true
@@ -835,7 +851,9 @@ final class Panel: NSObject, NSTextFieldDelegate {
   }
 
   private static func rank(_ v: NSView, in p: Panel) -> Int {
-    v === p.bar || v === p.strip ? 2 : (v === p.activeTab?.live?.view ? 1 : 0)
+    if v === p.confirmCard { return 4 }
+    if v === p.confirmBackdrop { return 3 }
+    return v === p.bar || v === p.strip ? 2 : (v === p.activeTab?.live?.view ? 1 : 0)
   }
 
   /// Keeps the page on show above every other page, so a page that a borrow
@@ -938,10 +956,105 @@ final class Panel: NSObject, NSTextFieldDelegate {
     engine.focus()
   }
 
-  /// Closes a tab. Closing the last one closes the pane.
+  private func tabTitle(_ t: Tab) -> String {
+    if !t.title.isEmpty { return String(t.title.prefix(40)) }
+    if let h = URL(string: t.url)?.host, !h.isEmpty { return h }
+    return t.url.isEmpty || t.url == "about:blank" ? "New Tab" : String(t.url.prefix(40))
+  }
+
+  /// Whether closing should be confirmed, from Rex's own setting
+  /// (Workspace.closeConfirmationMode): always, automatic (only a whole pane,
+  /// when it shows a page) or never. An unknown or missing setting counts as
+  /// always, Rex's default.
+  static func shouldAskToClose(paneOnly: Bool, hasPage: Bool) -> Bool {
+    switch (RexChrome.value("closeConfirmationMode") as? String)?.lowercased() ?? "always" {
+    case "never": return false
+    case "automatic": return paneOnly && hasPage
+    default: return true
+    }
+  }
+
+  /// Closes a tab the person asked to close (Cmd-W, the tab strip's button):
+  /// asks first when Rex is set to ask. Closes from scripts (the API and CLI)
+  /// call `closeTab` directly and are never asked.
+  func requestClose(_ t: Tab) {
+    guard tabs.contains(where: { $0 === t }) else { return }
+    let paneOnly = tabs.count == 1
+    let hasPage = !t.url.isEmpty && t.url != "about:blank"
+    guard Panel.shouldAskToClose(paneOnly: paneOnly, hasPage: hasPage) else { return closeTab(t) }
+    askConfirm(paneOnly ? "Close browser pane?" : "Close tab “\(tabTitle(t))”?") { [weak self] in
+      self?.closeTab(t)
+    }
+  }
+
+  /// Shows a small card in the middle of the pane asking a question, with
+  /// Cancel and Close. Escape or Return cancels; Cmd-W or the Close button
+  /// accepts. The page below takes no keys while the card is up.
+  func askConfirm(_ message: String, accept: @escaping () -> Void) {
+    dismissConfirm()
+    // A dim layer over the page keeps clicks off it while the card is up.
+    let backdrop = NSView()
+    backdrop.wantsLayer = true
+    backdrop.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
+    let card = NSVisualEffectView()
+    card.material = .popover
+    card.blendingMode = .withinWindow
+    card.state = .active
+    card.wantsLayer = true
+    card.layer?.cornerRadius = 12
+    card.layer?.masksToBounds = true
+    let label = NSTextField(labelWithString: message)
+    label.font = .systemFont(ofSize: 13, weight: .medium)
+    label.lineBreakMode = .byTruncatingTail
+    let cancel = NSButton(title: "Cancel", target: self, action: #selector(confirmCancel))
+    cancel.bezelStyle = .rounded
+    let close = NSButton(title: "Close", target: self, action: #selector(confirmClose))
+    close.bezelStyle = .rounded
+    close.contentTintColor = .systemRed
+    card.addSubview(label)
+    card.addSubview(cancel)
+    card.addSubview(close)
+    window.contentView?.addSubview(backdrop)
+    window.contentView?.addSubview(card)
+    confirmBackdrop = backdrop
+    confirmCard = card
+    confirmLabel = label
+    confirmButtons = [cancel, close]
+    confirmAccept = accept
+    window.makeKey()
+    layout()
+  }
+
+  func dismissConfirm() {
+    confirmCard?.removeFromSuperview()
+    confirmBackdrop?.removeFromSuperview()
+    confirmCard = nil
+    confirmBackdrop = nil
+    confirmLabel = nil
+    confirmButtons = []
+    confirmAccept = nil
+  }
+
+  /// Accepts the question on the card, as the Close button does.
+  func acceptConfirm() {
+    let accept = confirmAccept
+    dismissConfirm()
+    accept?()
+  }
+
+  @objc private func confirmCancel() { dismissConfirm() }
+  @objc private func confirmClose() { acceptConfirm() }
+
+  /// Closes a tab. Closing the last one closes the pane. Both go into the
+  /// Undo Close history first.
   func closeTab(_ t: Tab) {
     guard let i = tabs.firstIndex(where: { $0 === t }) else { return }
-    if tabs.count == 1 { Rex.async(["block", "close", id]); return }
+    dismissConfirm()
+    if tabs.count == 1 {
+      App.shared.closePaneForUndo(self)
+      return
+    }
+    App.shared.recordTabClose(pane: self, tab: t, index: i)
     if borrow?.to === t { borrow = nil }
     tabs.remove(at: i)
     if activeTab === t {
@@ -1045,6 +1158,15 @@ final class Panel: NSObject, NSTextFieldDelegate {
     place(urlField, NSRect(x: 84, y: 4, width: max(40, b.width - 92), height: 22))
     let page = NSRect(x: 0, y: 0, width: b.width, height: max(0, b.height - h - s))
     for t in tabs { if let v = t.live?.view { place(v, page) } }
+    if let card = confirmCard {
+      confirmBackdrop?.frame = b
+      let cw = min(360, max(0, b.width - 24)), ch: CGFloat = 104
+      card.frame = NSRect(x: (b.width - cw) / 2, y: (b.height - ch) / 2, width: cw, height: ch)
+      confirmLabel?.frame = NSRect(x: 18, y: ch - 42, width: cw - 36, height: 20)
+      for (i, btn) in confirmButtons.enumerated() {
+        btn.frame = NSRect(x: cw - 18 - CGFloat(confirmButtons.count - i) * 88 + 4, y: 16, width: 84, height: 28)
+      }
+    }
   }
 
   func updateChrome() {
@@ -1094,7 +1216,18 @@ final class Panel: NSObject, NSTextFieldDelegate {
     urlField.currentEditor()?.selectAll(nil)
   }
 
+  /// Puts back a tab that was closed, at the place it had, and shows it.
+  func restoreTab(id: String, url: String, title: String, at index: Int) {
+    var tid: String? = id
+    if id.isEmpty || tabs.contains(where: { $0.id == id })
+        || id.range(of: #"^t[1-9][0-9]{0,8}$"#, options: .regularExpression) == nil { tid = nil }
+    if let n = tid.flatMap({ Int($0.dropFirst()) }), n > tabCounter { tabCounter = n }
+    let t = makeTab(id: tid, url: url, title: title, asleep: true, at: min(max(index, 0), tabs.count))
+    select(t)
+  }
+
   func close() {
+    dismissConfirm()
     borrow = nil
     tabs.forEach { $0.close() }
     window.orderOut(nil)
@@ -1263,6 +1396,13 @@ final class Tracker {
     Timer.scheduledTimer(withTimeInterval: Tracker.safetyPollInterval, repeats: true) { [weak self] _ in self?.refreshAll() }
     // A press of the mouse may start a window drag or a resize.
     NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in self?.wake(for: 1) }
+    // Switching Spaces (Desktops) changes whether Rex's window is on screen;
+    // look at the full rate for a moment so panes hide or follow at once
+    // instead of lingering on the Space that was just left.
+    NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+                                                      object: nil, queue: .main) { [weak self] _ in
+      self?.wake(for: 1.0)
+    }
     startEvents()
   }
 
@@ -1464,6 +1604,13 @@ final class Tracker {
         if let v = view {
           self.views[session] = v
           Tracker.sessionLabels = Set(self.views.values.compactMap { $0["label"] as? String })
+          // Keep where each pane sits for Undo Close: its place is gone once
+          // the pane closes, so it is saved on every layout change.
+          let rev = (v["revision"] as? NSNumber)?.intValue ?? 0
+          for p in App.shared.panels.values where p.session == session && p.lastPlacementRevision != rev {
+            p.lastPlacementRevision = rev
+            if let place = Tracker.capturePlacement(block: p.id, in: v) { p.lastPlacement = place }
+          }
           self.reconcile(session)
           // A newly placed pane can take ~0.5s for Rex.app to mount its
           // terminal and send a desired size. Recheck just that pane on a
@@ -1541,7 +1688,9 @@ final class Tracker {
     let ids = Set(Tracker.allBlockIDs(v))
     for p in App.shared.panels.values where p.session == session && !ids.contains(p.id) {
       log("pane \(p.id.suffix(6)) closed: Rex no longer has its block")
+      App.shared.recordClosedFromPanel(p)
       App.shared.closePanel(p.id)
+      App.shared.forgetTabs(p.id)
     }
   }
 
@@ -1638,6 +1787,77 @@ final class Tracker {
   static func rect(_ any: Any?) -> CGRect? {
     guard let a = any as? [NSNumber], a.count == 4 else { return nil }
     return CGRect(x: a[0].doubleValue, y: a[1].doubleValue, width: a[2].doubleValue, height: a[3].doubleValue)
+  }
+
+  /// The splits walked through to reach block `id`, shallowest first. Empty
+  /// when the layer's layout is the block itself; nil when it isn't there.
+  static func layoutPath(to id: String, in node: Any?) -> [(node: [String: Any], side: String)]? {
+    guard let d = node as? [String: Any] else { return nil }
+    if let b = d["block_id"] as? String { return b == id ? [] : nil }
+    guard let sp = d["split"] as? [String: Any] else { return nil }
+    if let p = layoutPath(to: id, in: sp["before"]) { return [(d, "before")] + p }
+    if let p = layoutPath(to: id, in: sp["after"]) { return [(d, "after")] + p }
+    return nil
+  }
+
+  /// Where a pane sits in its window's layout, in a form that can be saved
+  /// and used later to split the right block beside it: the nearest split
+  /// above it, its sibling there (a block or a split), the side, and the
+  /// split's ratio. "solo" when the pane is its window's only block.
+  static func capturePlacement(block id: String, in view: [String: Any]) -> [String: Any]? {
+    for win in view["windows"] as? [[String: Any]] ?? [] {
+      let layers = win["layers"] as? [[String: Any]] ?? []
+      for layer in layers {
+        guard let root = layer["layout"], let path = layoutPath(to: id, in: root) else { continue }
+        let kind = layer["kind"] as? String ?? ""
+        let windowID = win["window_id"] as? String ?? ""
+        if path.isEmpty {
+          if kind == "tiled", layers.count == 1, (layer["blocks"] as? [[String: Any]] ?? []).count == 1 {
+            return ["mode": "solo", "window": windowID]
+          }
+          return ["mode": "float", "window": windowID]
+        }
+        // The deepest split on the way to the block is its nearest ancestor;
+        // the block's sibling there is what the space went to when it closed.
+        guard let (node, side) = path.last,
+              let sp = node["split"] as? [String: Any] else { continue }
+        let sibling = (side == "before" ? sp["after"] : sp["before"]) as? [String: Any]
+        var anchor = "", anchorKind = ""
+        if let b = sibling?["block_id"] as? String, !b.isEmpty { anchor = b; anchorKind = "block" }
+        else if let s = sibling?["split"] as? [String: Any], let sid = s["split_id"] as? String { anchor = sid; anchorKind = "split" }
+        guard !anchor.isEmpty else { continue }
+        return ["mode": "split", "anchor": anchor, "anchor_kind": anchorKind,
+                "direction": sp["direction"] as? String ?? "horizontal", "side": side,
+                "ratio": (sp["ratio"] as? NSNumber)?.doubleValue ?? 0.5, "window": windowID]
+      }
+    }
+    return nil
+  }
+
+  /// Whether an anchor saved by `capturePlacement` still exists in `view`.
+  static func anchorExists(_ anchor: String, in view: [String: Any]) -> Bool {
+    if anchor.hasPrefix("block:") { return allBlockIDs(view).contains(anchor) }
+    if anchor.hasPrefix("split:") {
+      func hasSplit(_ node: Any?) -> Bool {
+        guard let d = node as? [String: Any], let s = d["split"] as? [String: Any] else { return false }
+        if s["split_id"] as? String == anchor { return true }
+        return hasSplit(s["before"]) || hasSplit(s["after"])
+      }
+      for win in view["windows"] as? [[String: Any]] ?? [] {
+        for layer in win["layers"] as? [[String: Any]] ?? [] where hasSplit(layer["layout"]) { return true }
+      }
+    }
+    return false
+  }
+
+  /// The block a reopened pane splits beside when its old place is gone:
+  /// the focused block of the active window, else any block in the session.
+  static func fallbackAnchor(in view: [String: Any]) -> String? {
+    let windows = view["windows"] as? [[String: Any]] ?? []
+    if let active = view["active_window_id"] as? String,
+       let w = windows.first(where: { $0["window_id"] as? String == active }),
+       let f = w["focused_block_id"] as? String, !f.isEmpty { return f }
+    return allBlockIDs(view).first
   }
 
   static func find(_ id: String, in node: Any?) -> CGRect? {
@@ -2220,6 +2440,12 @@ final class App: NSObject, NSApplicationDelegate {
     guard let p = keyPanel else { return false }
     let m = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
     let c = e.charactersIgnoringModifiers?.lowercased() ?? ""
+    if p.confirming {
+      if m.isEmpty, e.keyCode == 53 || e.keyCode == 36 || e.keyCode == 76 { p.dismissConfirm(); return true }
+      if m == .command, c == "w" { p.acceptConfirm(); return true }
+      if m.contains(.command) { return false }
+      return true
+    }
     if m == .command {
       switch c {
       case "l": p.focusURL(); return true
@@ -2230,7 +2456,7 @@ final class App: NSObject, NSApplicationDelegate {
       case "-": p.engine.zoom = max(0.3, p.engine.zoom - 0.1); return true
       case "0": p.engine.zoom = 1; return true
       case "t": p.newTabFromUI(); return true
-      case "w": p.closeTab(p.activeTab); return true
+      case "w": p.requestClose(p.activeTab); return true
       default: break
       }
     }
@@ -2238,6 +2464,10 @@ final class App: NSObject, NSApplicationDelegate {
     if e.keyCode == 48, m == .control { p.selectNext(1); return true }
     if e.keyCode == 48, m == [.control, .shift] { p.selectNext(-1); return true }
     if m == [.command, .shift], c == "r" { p.engine.reload(fromOrigin: true); return true }
+    if m == [.command, .shift], c == "t" {
+      undoClose { r in if r == nil { NSSound.beep() } }
+      return true
+    }
     if m == [.command, .shift], c == "b" { openPane(beside: p.id, session: p.session, url: ""); return true }
     if m == [.control, .option] || m == [.control, .option, .function] || m == [.control, .option, .numericPad, .function] {
       let dir: String? = [123: "left", 124: "right", 125: "down", 126: "up"][Int(e.keyCode)]
@@ -2381,6 +2611,195 @@ final class App: NSObject, NSApplicationDelegate {
     if savedTabs.removeValue(forKey: id) != nil { savedTabsDirty = true; saveTabsSoon() }
   }
 
+  // MARK: Undo Close
+
+  /// Panes and tabs closed in the last minute, newest first. Kept on disk so
+  /// Undo Close still works after the app restarts.
+  static let closedTTL: Double = 60
+  static let closedMax = 10
+
+  lazy var recentlyClosed: [[String: Any]] = loadClosed()
+  var closedFile: URL { Config.dir.appendingPathComponent("closed-\(Engine.name).json") }
+  /// Tab lists of reopened panes waiting for their pane script to register.
+  var pendingRestore: [String: [String: Any]] = [:]
+
+  func loadClosed() -> [[String: Any]] {
+    guard let data = try? Data(contentsOf: closedFile),
+          let o = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+    let cutoff = Date().timeIntervalSince1970 - App.closedTTL
+    return Array(o.filter { (($0["closed_at"] as? NSNumber)?.doubleValue ?? 0) > cutoff }.prefix(App.closedMax))
+  }
+
+  func saveClosed() {
+    guard let data = try? JSONSerialization.data(withJSONObject: recentlyClosed, options: [.sortedKeys]) else { return }
+    let tmp = closedFile.appendingPathExtension("new-\(ProcessInfo.processInfo.processIdentifier)")
+    unlink(tmp.path)
+    let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard fd >= 0 else { return log("couldn't save closed tabs: \(String(cString: strerror(errno)))") }
+    let wrote = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    Darwin.close(fd)
+    if wrote == data.count, rename(tmp.path, closedFile.path) == 0 { return }
+    log("couldn't save closed tabs: \(String(cString: strerror(errno)))")
+    unlink(tmp.path)
+  }
+
+  func addClosed(_ entry: [String: Any]) {
+    var list = recentlyClosed
+    if entry["kind"] as? String == "pane" {
+      list.removeAll { ($0["kind"] as? String) == "pane" && ($0["pane_id"] as? String) == (entry["pane_id"] as? String) }
+    }
+    list.insert(entry, at: 0)
+    let cutoff = Date().timeIntervalSince1970 - App.closedTTL
+    recentlyClosed = Array(list.filter { (($0["closed_at"] as? NSNumber)?.doubleValue ?? 0) > cutoff }.prefix(App.closedMax))
+    saveClosed()
+  }
+
+  static func paneEntry(_ p: Panel, placement: [String: Any]?) -> [String: Any] {
+    let s = p.savedState
+    let tabs: [[String: Any]] = s.tabs.map { ["id": $0["id"] ?? "", "url": $0["url"] ?? "", "title": $0["title"] ?? ""] }
+    let active = min(max(s.active, 0), max(tabs.count - 1, 0))
+    var e: [String: Any] = ["kind": "pane", "session": p.session, "pane_id": p.id, "tabs": tabs,
+                            "active": active, "counter": s.counter,
+                            "closed_at": Date().timeIntervalSince1970]
+    if active < tabs.count { e["title"] = tabs[active]["title"] ?? "" }
+    if let placement { e["placement"] = placement }
+    return e
+  }
+
+  /// Puts a pane's tabs in the Undo Close history, once. Called when the pane
+  /// is closed from the UI (with the place it had) and from the /close route
+  /// or the tracker when it goes away any other way.
+  func recordClosedFromPanel(_ p: Panel, placement: [String: Any]? = nil) {
+    guard !p.closeRecorded else { return }
+    p.closeRecorded = true
+    let place = placement ?? p.lastPlacement
+      ?? Tracker.capturePlacement(block: p.id, in: tracker.views[p.session] ?? [:])
+    addClosed(App.paneEntry(p, placement: place))
+    log("undo close: remembered pane \(p.id.suffix(6)) with \(p.tabs.count) tab(s)")
+  }
+
+  /// Closes a pane the person asked to close: remembers where it sat first,
+  /// then closes the Rex block.
+  func closePaneForUndo(_ p: Panel) {
+    guard !p.closeRecorded else { return }
+    p.closeRecorded = true
+    let entry = App.paneEntry(p, placement: p.lastPlacement)
+    let id = p.id, session = p.session
+    Rex.queue.async {
+      var entry = entry
+      if let v = Rex.view(session), let place = Tracker.capturePlacement(block: id, in: v) { entry["placement"] = place }
+      _ = Rex.run(["block", "close", "-s", session, id])
+      DispatchQueue.main.async {
+        self.addClosed(entry)
+        log("undo close: remembered pane \(id.suffix(6))")
+        self.closePanel(id)
+        self.forgetTabs(id)
+      }
+    }
+  }
+
+  func recordTabClose(pane p: Panel, tab t: Tab, index: Int) {
+    let e: [String: Any] = ["kind": "tab", "session": p.session, "pane_id": p.id,
+                            "tabs": [["id": t.id, "url": t.url, "title": t.title]],
+                            "active": index, "counter": 0, "title": t.title,
+                            "closed_at": Date().timeIntervalSince1970]
+    addClosed(e)
+  }
+
+  static func rexCall(_ method: String, _ args: [String: Any]) -> [String: Any]? {
+    guard let data = try? JSONSerialization.data(withJSONObject: args),
+          let json = String(data: data, encoding: .utf8),
+          let out = Rex.run(["api", "call", method, json]),
+          let o = try? JSONSerialization.jsonObject(with: out) as? [String: Any] else { return nil }
+    return o
+  }
+
+  /// Reopens the browser pane or tab closed most recently, if it can still
+  /// be undone and what holds it (its pane, or its Rex session) still exists.
+  /// `done` gets what came back, or nil when there was nothing to reopen.
+  func undoClose(_ done: @escaping ([String: Any]?) -> Void) {
+    let cutoff = Date().timeIntervalSince1970 - App.closedTTL
+    if let i = recentlyClosed.firstIndex(where: { (($0["closed_at"] as? NSNumber)?.doubleValue ?? 0) <= cutoff }) {
+      recentlyClosed.removeSubrange(i...)
+      saveClosed()
+    }
+    guard let entry = recentlyClosed.first else { return done(nil) }
+    recentlyClosed.removeFirst()
+    saveClosed()
+    if entry["kind"] as? String == "tab" {
+      if let pid = entry["pane_id"] as? String, let p = panels[pid], let tab = (entry["tabs"] as? [[String: Any]])?.first {
+        let tid = tab["id"] as? String ?? ""
+        p.restoreTab(id: tid, url: tab["url"] as? String ?? "", title: tab["title"] as? String ?? "",
+                     at: (entry["active"] as? NSNumber)?.intValue ?? p.tabs.count)
+        log("undo close: restored tab \(tid) in pane \(pid.suffix(6))")
+        return done(["restored": true, "kind": "tab", "pane_id": p.id, "tab": tid])
+      }
+      return undoClose(done)
+    }
+    guard let session = entry["session"] as? String else { return undoClose(done) }
+    Rex.queue.async {
+      let view = Rex.view(session)
+      DispatchQueue.main.async {
+        guard let view else {
+          log("undo close: session \(session.suffix(6)) is gone")
+          return self.undoClose(done)
+        }
+        self.reopenPane(entry, session: session, view: view) { id in
+          if let id { done(["restored": true, "kind": "pane", "pane_id": id]) } else { self.undoClose(done) }
+        }
+      }
+    }
+  }
+
+  /// Opens a new pane where the closed one sat (or as close to it as the
+  /// layout allows) and hands its saved tabs to its first register.
+  func reopenPane(_ entry: [String: Any], session: String, view: [String: Any], done: @escaping (String?) -> Void) {
+    let tabs = entry["tabs"] as? [[String: Any]] ?? []
+    let active = (entry["active"] as? NSNumber)?.intValue ?? 0
+    let url = active >= 0 && active < tabs.count ? (tabs[active]["url"] as? String ?? "") : ""
+    let pane = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/rexweb-pane").path
+    let command = ["env", "REXWEB_FOCUS=true", "REXWEB_ENGINE=\(Engine.name)", pane, url]
+    let node: [String: Any] = ["block": ["flavor": "com.superlogical.terminal.shell", "label": "browser",
+                                         "options": ["command": command]]]
+    let restore: [String: Any] = ["tabs": tabs, "active": active, "counter": (entry["counter"] as? NSNumber)?.intValue ?? 0]
+
+    let place = entry["placement"] as? [String: Any]
+    let mode = place?["mode"] as? String ?? ""
+    var method = "session.new_split"
+    var args: [String: Any] = ["session_id": session, "focus": true, "layout": node]
+    if mode == "solo" {
+      method = "session.new_window"
+    } else if mode == "split", let anchor = place?["anchor"] as? String, Tracker.anchorExists(anchor, in: view) {
+      let ratio = (place?["ratio"] as? NSNumber)?.doubleValue ?? 0.5
+      args["anchor_id"] = anchor
+      args["direction"] = place?["direction"] as? String ?? "horizontal"
+      args["side"] = place?["side"] as? String ?? "after"
+      args["ratio"] = max(0.02, min(0.98, ratio))
+    } else if let anchor = Tracker.fallbackAnchor(in: view) {
+      args["anchor_id"] = anchor
+      args["direction"] = "horizontal"
+      args["side"] = "after"
+      args["ratio"] = 0.5
+    } else {
+      method = "session.new_window"
+    }
+    Rex.queue.async {
+      let out = App.rexCall(method, args)
+      DispatchQueue.main.async {
+        guard let id = (out?["block_ids"] as? [Any])?.compactMap({ $0 as? String }).first else {
+          log("undo close: couldn't reopen pane in session \(session.suffix(6))")
+          return done(nil)
+        }
+        self.pendingRestore[id] = restore
+        // A pane that registered before the restore was ready starts blank;
+        // closing it makes its script register again and pick the tabs up.
+        if let p = self.panels[id], !p.restored { self.closePanel(id) }
+        log("undo close: reopened pane \(id.suffix(6)) in session \(session.suffix(6))")
+        done(id)
+      }
+    }
+  }
+
   /// Once a minute: unloads idle background tabs and keeps the saved tab list fresh.
   func startTabTimer() {
     Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -2429,24 +2848,32 @@ final class App: NSObject, NSApplicationDelegate {
       guard let id = input["id"] as? String, let session = input["session"] as? String else { return fail("id and session required") }
       if let p = panels[id] { return ok(p.info()) }
       // A pane that still has saved tabs is coming back after the app
-      // restarted. Its tabs win over the address the pane script sends.
-      let p = Panel(id: id, session: session, restore: savedTabs[id], toolbar: input["toolbar"] as? Bool ?? true)
+      // restarted. A pane reopened by Undo Close brings the tabs held in
+      // pendingRestore. They win over the address the pane script sends.
+      let pending = pendingRestore.removeValue(forKey: id)
+      let restore = savedTabs[id] ?? pending
+      let p = Panel(id: id, session: session, restore: restore, toolbar: input["toolbar"] as? Bool ?? true)
       panels[id] = p
       tracker.refresh(session)
       let url = p.restored ? p.activeTab.url : (input["url"] as? String ?? "")
       if !p.restored, !url.isEmpty { p.load(url) }
       log("pane \(id.suffix(6)) registered in session \(session.suffix(6)), \(p.restored ? "with \(p.tabs.count) saved tab(s)" : "url \(url.isEmpty ? "(none)" : String(url.prefix(200)))")")
       if input["focus"] as? Bool == true {
-        p.focusURLWhenShown = url.isEmpty
+        p.focusURLWhenShown = url.isEmpty && !p.restored
         self.focus(p)
       }
       return ok(p.info())
     case "/close":
       guard let id = input["id"] as? String else { return fail("id required") }
-      if panels[id] != nil { log("pane \(id.suffix(6)) closed by its pane script or the CLI") }
+      if let p = panels[id] { log("pane \(id.suffix(6)) closed by its pane script or the CLI") ; recordClosedFromPanel(p) }
       closePanel(id)
       forgetTabs(id)
       return ok(["closed": id])
+    case "/undo":
+      undoClose { r in
+        if let r { ok(r) } else { reply(409, ["error": "nothing to undo"]) }
+      }
+      return
     case "/cookies":
       let list = input["cookies"] as? [[String: Any]] ?? []
       var n = 0

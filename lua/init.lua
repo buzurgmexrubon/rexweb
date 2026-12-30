@@ -11,8 +11,12 @@
 --     chromium_key = false,  -- open a Chromium pane; set a key such as "opt+shift+cmd+b"
 --     split = "right",       -- right, left, above, or below
 --     ratio = 0.5,           -- the share of the split the browser pane gets
---     home = "",             -- the page a new pane opens; empty focuses the address bar
+--     home = "",             -- the page a new pane opens (also from `rexweb open`, the
+--                            -- browser pane's own shortcut, and Undo Close); empty
+--                            -- focuses the address bar
 --     engine = nil,          -- "webkit" or "chromium"; nil leaves the choice to rexweb-pane
+--     undo_key = "shift+cmd+t", -- reopen the pane or tab closed most recently, else
+--                               -- Rex's own Undo Close; false for no shortcut
 --   }
 --
 -- engine = "chromium" and the Chromium actions need RexWebChromium.app
@@ -32,6 +36,7 @@ local defaults = {
   split = "right",
   ratio = 0.5,
   home = "",
+  undo_key = "shift+cmd+t",
 }
 
 local placement = {
@@ -148,6 +153,40 @@ function M.setup(opts)
   end
   if opts.chromium_key then
     rex.bind(opts.chromium_key, "rexweb_open_chromium")
+  end
+
+  -- The pane script reads this when a pane opens without a URL, so every way
+  -- of opening a pane uses the same start page.
+  do
+    local path = (os.getenv("HOME") or "") .. "/.rexweb/home"
+    if opts.home == "" then
+      os.remove(path)
+    else
+      local f = io.open(path, "w")
+      if f ~= nil then f:write(opts.home); f:close() end
+    end
+  end
+
+  -- Shift-Cmd-T in a terminal pane. In a browser pane the app handles it.
+  -- RexWeb's own closes are reopened from its dialog; when it has nothing to
+  -- reopen, the key does what it always did and asks Rex to undo its close.
+  rex.action{
+    name = "rexweb_undo",
+    title = "Undo Close",
+    description = "Reopen the browser pane or tab closed most recently; otherwise undo Rex's last close.",
+    category = "Browser",
+    keywords = "undo close reopen restore closed tab pane",
+    run = function(ctx, args)
+      local cli = (os.getenv("HOME") or "") .. "/.local/bin/rexweb"
+      local f = io.open(cli, "r")
+      if f ~= nil then f:close() else cli = "rexweb" end
+      local r = rex.exec({ cli, "undo" }, { timeout = 8 })
+      if r ~= nil and r.ok then return true end
+      rex.client.queue("session.undo_close")
+    end,
+  }
+  if opts.undo_key then
+    rex.bind(opts.undo_key, "rexweb_undo")
   end
 end
 

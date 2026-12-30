@@ -24,6 +24,7 @@ Panes:
   ls, list    List browser panes
   focus       Give a browser pane the keyboard
   close       Close a browser pane
+  undo        Reopen the pane or tab closed most recently (also Shift-Cmd-T)
 
 Tabs:
   tabs        List a pane's tabs
@@ -876,9 +877,37 @@ case "$cmd" in
   close)
     parse "$@"; no_tab "It closes the whole pane. Use \"rexweb tab close TAB\" to close one tab."
     [ ${#rest[@]} -eq 0 ] || die "unknown argument: ${rest[0]}. Name the pane with -b BLOCK."
-    id="$(api /info "$(target)" | jq -r .id)"
-    rex block close "$id" >/dev/null 2>&1 || api /close "$(jq -nc --arg id "$id" '{id:$id}')" >/dev/null
+    info="$(api /info "$(target)")"
+    id="$(jq -r .id <<<"$info")"
+    # rex block close needs the session that holds the block; the pane's own
+    # session is the one it names, not the caller's (which may be a different one).
+    sess="$(jq -r '.session // empty' <<<"$info")"
+    if [ -n "$sess" ]; then
+      rex block close -s "$sess" "$id" >/dev/null 2>&1 || api /close "$(jq -nc --arg id "$id" '{id:$id}')" >/dev/null
+    else
+      rex block close "$id" >/dev/null 2>&1 || api /close "$(jq -nc --arg id "$id" '{id:$id}')" >/dev/null
+    fi
     [ "$json" = 1 ] && jq -nc --arg id "$id" '{closed:$id}' || echo "$id"
+    ;;
+
+  undo)
+    parse "$@"; no_tab "Undo Close covers panes and tabs from either app."
+    [ ${#rest[@]} -eq 0 ] || die "unknown argument: ${rest[0]}"
+    # Each engine app keeps its own close history; ask both, newest win is the caller's.
+    ports="$wport $cport"; [ -z "${REXWEB_PORT:-}" ] || ports="$port"
+    out="" code=000
+    for p in $ports; do
+      out="$(tcurl -m 8 -w '\n%{http_code}' -X POST "http://127.0.0.1:$p/undo" -H 'content-type: application/json' -d '{}' 2>/dev/null)" || continue
+      code="${out##*$'\n'}"; out="${out%$'\n'*}"
+      if [ "$code" = 200 ]; then
+        if [ "$json" = 1 ]; then jq . <<<"$out"
+        else jq -r '"restored \(.kind) \(.pane_id // "" | .[-8:])\(if .tab then " \(.tab)" else "" end)"' <<<"$out"; fi
+        exit 0
+      fi
+      code=000
+    done
+    if [ "$json" = 1 ]; then jq -nc '{restored:false}'; else echo "nothing to undo" >&2; fi
+    exit 3
     ;;
 
   tabs)
