@@ -22,6 +22,10 @@ struct Config {
   var settle = 0.1
   /// Whether a pane on show also hides while it is only being resized.
   var hideOnResize = false
+  /// Log the tracker's decisions (why a pane is hidden, which Rex windows are
+  /// on screen) to rexweb.log, once per change. Off by default: it is for
+  /// debugging Space switches and mount timing.
+  var debugTracker = false
   var rexBin = ""
   var configError: String?
 
@@ -84,6 +88,7 @@ struct Config {
       if ms >= 0 && ms <= 2000 { c.settle = ms / 1000 } else { c.configError = "settle_ms must be from 0 to 2000" }
     }
     if let h = o["hide_on_resize"] as? Bool { c.hideOnResize = h }
+    if let d = o["debug_tracker"] as? Bool { c.debugTracker = d }
     if let t = o["links"] as? String {
       if ["tab", "split"].contains(t) { c.linkTarget = t } else { c.configError = "links must be \"split\" or \"tab\"" }
     }
@@ -1416,6 +1421,7 @@ final class Tracker {
     NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
                                                       object: nil, queue: .main) { [weak self] _ in
       self?.wake(for: 1.0)
+      self?.debugSpaceChange()
     }
     startEvents()
   }
@@ -1687,6 +1693,7 @@ final class Tracker {
   func forgetPanel(_ id: String, session: String) {
     cancelMountRetry(id)
     displayed.removeValue(forKey: id)
+    lastDebug.removeValue(forKey: id)
     grids.removeValue(forKey: id)
     if !App.shared.panels.values.contains(where: { $0.session == session }) {
       refreshTimers.removeValue(forKey: session)?.cancel()
@@ -1736,15 +1743,25 @@ final class Tracker {
   /// more for a moment while the window is being resized.
   static let looseFit = 300.0
 
-  static func rexWindows() -> (rex: [RexWindow], order: [Int]) {
+  static func rexWindows() -> (rex: [RexWindow], order: [Int], missionControl: Bool) {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var rex: [RexWindow] = []
     var order: [Int] = []
+    var shields: [CGRect] = []
+    var bars: [CGRect] = []
     for w in list {
       guard let n = w[kCGWindowNumber as String] as? Int else { continue }
       order.append(n)
       let owner = w[kCGWindowOwnerName as String] as? String ?? ""
       let layer = w[kCGWindowLayer as String] as? Int ?? 0
+      // Mission Control on macOS 27: WindowManager covers each display with a
+      // shield (layer 19) and draws the Spaces bar (layer 14) across its top.
+      if owner == "WindowManager", layer == 19 || layer == 14,
+         let bd = w[kCGWindowBounds as String] as? NSDictionary,
+         let r = CGRect(dictionaryRepresentation: bd) {
+        if layer == 19 { shields.append(r) } else { bars.append(r) }
+        continue
+      }
       guard layer == 0, owner == "Rex" || owner.hasPrefix("Rex ") else { continue }
       guard let bd = w[kCGWindowBounds as String] as? NSDictionary,
             let r = CGRect(dictionaryRepresentation: bd), r.width > 200, r.height > 200 else { continue }
@@ -1761,7 +1778,25 @@ final class Tracker {
       }
       rex.append(RexWindow(number: n, name: name, bounds: r))
     }
-    return (rex, order)
+    return (rex, order, missionControl(shields: shields, bars: bars))
+  }
+
+  /// Whether a WindowManager shield covers a display and the Spaces bar sits
+  /// along its top edge. App Expose has the shield alone, so the pair is
+  /// Mission Control. The bar only has to start at the shield's top edge and
+  /// span most of its width: on a notched display it is inset.
+  static func missionControl(shields: [CGRect], bars: [CGRect]) -> Bool {
+    for s in shields {
+      var count: UInt32 = 0
+      var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+      guard CGGetDisplaysWithRect(s, 16, &displays, &count) == .success, count > 0,
+            displays.prefix(Int(count)).contains(where: { CGDisplayBounds($0) == s }) else { continue }
+      let bar = bars.contains { b in
+        abs(b.minY - s.minY) <= 2 && b.width >= s.width / 2 && b.minX >= s.minX - 2 && b.maxX <= s.maxX + 2
+      }
+      if bar { return true }
+    }
+    return false
   }
 
   static func onScreenFraction(_ r: CGRect) -> Double {
@@ -1774,6 +1809,33 @@ final class Tracker {
       if !shared.isNull { area += Double(shared.width * shared.height) }
     }
     return area / Double(r.width * r.height)
+  }
+
+  /// Whether a Rex window label is Rex's default: "Window " and the window
+  /// id's 8 hex digits. A window named by the user shows its label in the
+  /// OS window title ("<label> - <session>"); a default-labelled one shows
+  /// its focused block's title there instead.
+  static func isDefaultWindowLabel(_ s: String) -> Bool {
+    guard s.hasPrefix("Window ") else { return false }
+    let hex = s.dropFirst("Window ".count)
+    return hex.count == 8 && hex.allSatisfy { $0.isHexDigit }
+  }
+
+  /// The label of the window in `view` that holds block `id`, and the
+  /// labels of the session's other windows. A session can have several
+  /// windows, and Rex titles each "<window label> - <session label>" (or the
+  /// focused block's title in place of a default "Window xxxxxxxx" label).
+  static func windowLabels(of id: String, in view: [String: Any]) -> (own: String?, others: [String]) {
+    var own: String?
+    var others: [String] = []
+    for w in view["windows"] as? [[String: Any]] ?? [] {
+      let label = w["label"] as? String ?? ""
+      let holds = (w["layers"] as? [[String: Any]] ?? []).contains { l in
+        (l["blocks"] as? [[String: Any]] ?? []).contains { $0["block_id"] as? String == id }
+      }
+      if holds { own = label } else if !label.isEmpty { others.append(label) }
+    }
+    return (own, others)
   }
 
   static func placement(of id: String, in view: [String: Any]) -> (rect: CGRect, floating: Bool)? {
@@ -1902,15 +1964,42 @@ final class Tracker {
     if panels.isEmpty { return }
     ticks += 1
     if Date().timeIntervalSince(lastChange) > 1, ticks % 6 != 0 { return }
-    let (rexWins, order) = Tracker.rexWindows()
+    let (rexWins, order, missionControl) = Tracker.rexWindows()
     let rexActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
     let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    if missionControl {
+      // Mission Control scales every window down into the grid; our panes
+      // are windows of their own and would shrink and hop along with the
+      // zoom. Hide them while the overview is up instead.
+      for p in panels { hide(p); debugHidden(p, "Mission Control") }
+      rexWasActive = rexActive
+      return
+    }
 
     for p in panels {
-      guard displayed[p.id] == true, let v = views[p.session], let place = Tracker.placement(of: p.id, in: v) else { hide(p); continue }
+      guard displayed[p.id] == true else {
+        hide(p); debugHidden(p, "Rex says not displayed"); continue
+      }
+      guard let v = views[p.session] else { hide(p); debugHidden(p, "no session view"); continue }
+      let wLabels = Tracker.windowLabels(of: p.id, in: v)
+      guard let place = Tracker.placement(of: p.id, in: v) else {
+        hide(p); debugHidden(p, "no placement (not in the active window)"); continue
+      }
       let ins = insets
       let frac = place.rect
-      guard let rw = window(for: p, place, v, rexWins, primaryHeight) else { hide(p); continue }
+      guard let rw = window(for: p, place, v, rexWins, primaryHeight, wLabels) else {
+        hide(p)
+        let label = v["label"] as? String ?? ""
+        let scores = grids[p.id].map { g in
+          rexWins.map { "\($0.number):\(Int(gridError(g, $0, place, primaryHeight)))" }
+        } ?? []
+        let pick = Tracker.pick(label: label, session: p.session, windows: rexWins, windowSession: windowSession,
+                                focusedSession: focusedSession,
+                                windowLabel: wLabels.own, otherWindowLabels: wLabels.others,
+                                fits: { w in grids[p.id].map { gridError($0, w, place, primaryHeight) < Tracker.looseFit } ?? true })
+        debugHidden(p, "no Rex window: onScreen=\(Tracker.debugWindows(rexWins)) pick=\(pick.map(String.init) ?? "nil") scores=\(scores) label=\(label) focused=\(focusedSession ?? "-") focusedMatch=\(p.session == focusedSession) paired=\(windowSession) grid=\(grids[p.id] != nil ? "yes" : "no") place=\(place.rect) floating=\(place.floating) ins=\(ins)")
+        continue
+      }
 
       let key = "\(frac) \(place.floating) \(ins) \(rw.number)"
       let home = "\(place.floating) \(rw.number)"
@@ -1930,13 +2019,13 @@ final class Tracker {
           if p.window.isKeyWindow { p.pendingFocus = true }
         }
       }
-      if Date() < p.settleUntil { hide(p); continue }
+      if Date() < p.settleUntil { hide(p); debugHidden(p, "settling"); continue }
       let (body, radius) = Tracker.body(frac, floating: place.floating, in: rw.bounds, ins)
       if let l = p.window.contentView?.layer, l.cornerRadius != CGFloat(radius) { l.cornerRadius = CGFloat(radius) }
       guard body.width > 20, body.height > 20 else {
         // Too small to draw. Remember the keyboard, which hiding takes away.
         if p.window.isKeyWindow { p.pendingFocus = true }
-        hide(p); continue
+        hide(p); debugHidden(p, "body too small \(Int(body.width))x\(Int(body.height))"); continue
       }
       let x0 = (body.minX).rounded(.up), x1 = (body.maxX).rounded(.down)
       let y0 = (body.minY).rounded(.up), y1 = (body.maxY).rounded(.down)
@@ -1964,6 +2053,11 @@ final class Tracker {
         }
       }
       p.visible = true
+      let direct = Tracker.pick(label: v["label"] as? String ?? "", session: p.session, windows: rexWins,
+                                windowSession: windowSession, focusedSession: focusedSession,
+                                windowLabel: wLabels.own, otherWindowLabels: wLabels.others,
+                                fits: { w in grids[p.id].map { gridError($0, w, place, primaryHeight) < Tracker.looseFit } ?? true })
+      debugShown(p, "rw=\(rw.number) pick=\(direct.map(String.init) ?? "nil") onScreen=\(Tracker.debugWindows(rexWins))")
       if p.pendingFocus {
         p.pendingFocus = false
         App.shared.focus(p)
@@ -2016,9 +2110,23 @@ final class Tracker {
   /// otherwise be taken for the focused session's.
   static func pick(label: String, session: String, windows: [RexWindow],
                    windowSession: [Int: String], focusedSession: String?,
+                   windowLabel: String? = nil, otherWindowLabels: [String] = [],
                    fits: (RexWindow) -> Bool = { _ in true }) -> Int? {
     func named(_ w: RexWindow) -> Bool {
-      !w.name.isEmpty && (w.name == label || w.name.hasSuffix(" - \(label)"))
+      guard !w.name.isEmpty else { return false }
+      if w.name == label { return true }
+      guard w.name.hasSuffix(" - \(label)") else { return false }
+      // Every window of a session ends in the same " - <session>", so the
+      // suffix alone cannot tell them apart: during the moment before the
+      // session view catches up with a window switch, the title of the new
+      // window still matches and the pane flashes over it. A user-named
+      // window puts its own label before the session (that label is in the
+      // view), so it must be the one we hold. A default "Window xxxxxxxx"
+      // one puts its focused block's title there instead, which the view
+      // doesn't carry: any prefix is accepted unless it names a sibling.
+      let prefix = String(w.name.dropLast(label.count + 3))
+      if let own = windowLabel, !own.isEmpty, !isDefaultWindowLabel(own) { return prefix == own }
+      return !otherWindowLabels.contains(prefix)
     }
     // A title with a session in it has " - " before the session's name.
     func namesAnother(_ w: RexWindow) -> Bool { w.name.contains(" - ") && !named(w) }
@@ -2037,11 +2145,14 @@ final class Tracker {
     }
   }
 
-  func window(for p: Panel, _ place: (rect: CGRect, floating: Bool), _ v: [String: Any], _ rexWins: [RexWindow], _ primaryHeight: CGFloat) -> RexWindow? {
+  func window(for p: Panel, _ place: (rect: CGRect, floating: Bool), _ v: [String: Any], _ rexWins: [RexWindow], _ primaryHeight: CGFloat,
+              _ wLabels: (own: String?, others: [String])) -> RexWindow? {
     let label = v["label"] as? String ?? ""
     let grid = grids[p.id]
     if let i = Tracker.pick(label: label, session: p.session, windows: rexWins, windowSession: windowSession,
-                            focusedSession: focusedSession, fits: { w in grid.map { score($0, w) < Tracker.looseFit } ?? true }) {
+                            focusedSession: focusedSession,
+                            windowLabel: wLabels.own, otherWindowLabels: wLabels.others,
+                            fits: { w in grid.map { score($0, w) < Tracker.looseFit } ?? true }) {
       return rexWins[i]
     }
     guard p.session == focusedSession else { return nil }
@@ -2055,10 +2166,16 @@ final class Tracker {
     let ranked = free.map { ($0, score(g, $0)) }.sorted { $0.1 < $1.1 }
     return ranked[1].1 - ranked[0].1 > 2 ? ranked[0].0 : nil
     func score(_ g: Rex.Grid, _ w: RexWindow) -> Double {
-      let body = Tracker.body(place.rect, floating: place.floating, in: w.bounds, insets).body
-      let s = Tracker.scale(at: w.bounds, primaryHeight: primaryHeight)
-      return abs(body.width - g.columns * g.cellWidth / s) + abs(body.height - g.rows * g.cellHeight / s)
+      gridError(g, w, place, primaryHeight)
     }
+  }
+
+  /// How far a pane's terminal grid is from the size its place in window `w`
+  /// would give it, in points. Small means the window likely shows this pane.
+  func gridError(_ g: Rex.Grid, _ w: RexWindow, _ place: (rect: CGRect, floating: Bool), _ primaryHeight: CGFloat) -> Double {
+    let body = Tracker.body(place.rect, floating: place.floating, in: w.bounds, insets).body
+    let s = Tracker.scale(at: w.bounds, primaryHeight: primaryHeight)
+    return abs(body.width - g.columns * g.cellWidth / s) + abs(body.height - g.rows * g.cellHeight / s)
   }
 
   static func body(_ frac: CGRect, floating: Bool, in b: CGRect, _ ins: Insets) -> (body: CGRect, radius: Double) {
@@ -2090,6 +2207,41 @@ final class Tracker {
 
   func hide(_ p: Panel) {
     if p.visible { p.window.orderOut(nil); p.visible = false; lastChange = Date() }
+  }
+
+  var lastDebug: [String: String] = [:]
+
+  static func debugWindows(_ wins: [RexWindow]) -> String {
+    "[" + wins.map { "\($0.number):\($0.name.isEmpty ? "-" : $0.name)@\(Int($0.bounds.width))x\(Int($0.bounds.height))+\(Int($0.bounds.minX)),\(Int($0.bounds.minY)))" }.joined(separator: ", ") + "]"
+  }
+
+  /// With `debug_tracker` on, logs what a Space switch looks like from here:
+  /// the Rex windows CoreGraphics still lists on screen, and the front app.
+  func debugSpaceChange() {
+    guard config.debugTracker else { return }
+    let (wins, _, mc) = Tracker.rexWindows()
+    let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
+    log("debug space changed: frontmost=\(front) missionControl=\(mc) rexOnScreen=\(Tracker.debugWindows(wins))")
+  }
+
+  /// With `debug_tracker` on, logs why a pane's overlay is hidden, once per
+  /// change of reason rather than on every tick. The reason is an autoclosure
+  /// so its cost (pick, grid scores, window list) is only paid when on.
+  func debugHidden(_ p: Panel, _ reason: @autoclosure () -> String) {
+    guard config.debugTracker else { return }
+    let r = reason()
+    guard lastDebug[p.id] != "hidden: \(r)" else { return }
+    lastDebug[p.id] = "hidden: \(r)"
+    log("debug \(p.id.suffix(6)) hidden: \(r)")
+  }
+
+  /// The same for a pane that is shown, saying which Rex window it went on.
+  func debugShown(_ p: Panel, _ detail: @autoclosure () -> String) {
+    guard config.debugTracker else { return }
+    let d = detail()
+    guard lastDebug[p.id] != "shown: \(d)" else { return }
+    lastDebug[p.id] = "shown: \(d)"
+    log("debug \(p.id.suffix(6)) shown: \(d)")
   }
 }
 
@@ -2421,6 +2573,11 @@ final class App: NSObject, NSApplicationDelegate {
     if let e = config.configError { log(e) }
     buildMenu()
     server.start()
+    // Rex's window titles (kCGWindowName) only come back with Screen Recording
+    // permission, and only an app that has asked is offered in the system's
+    // Screen Recording list. Without the titles panes cannot be matched to
+    // their Rex window on Spaces with more than one.
+    if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
     tracker.start()
     startTabTimer()
     saveOnTerminate()
